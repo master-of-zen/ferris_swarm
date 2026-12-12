@@ -1,0 +1,37 @@
+[package]
+name = "ferris-swarm-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ferris-swarm"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+dirs.workspace = true
+ferris-swarm-domain.workspace = true
+ferris-swarm-media.workspace = true
+ferris-swarm-scheduler.workspace = true
+ferris-swarm-transport.workspace = true
+ferris-swarm-worker.workspace = true
+futures.workspace = true
+indicatif.workspace = true
+reqwest.workspace = true
+rpassword.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true

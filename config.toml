@@ -1,12 +1,32 @@
+# Optional configuration. Unspecified paths use the user's config and cache directories.
 [client]
-node_addresses = ["http://127.0.0.1:50051"]
-encoder_params = ["-vf", "scale=1920:-1", "-c:v", "libsvtav1", "-preset", "4", "-crf", "50","-pix_fmt" ,"yuv420p10le"]
+local_mode = "auto"
+max_chunk_retries = 3
+mdns = true
+# work_dir = "./jobs"
+# peers_file = "/home/user/.config/ferris-swarm/peers.toml"
 
-[node]
-address = "0.0.0.0:50051"
-node_address = "0.0.0.0:50051"
-temp_dir = "./server_50051"
+[worker]
+bind_address = "0.0.0.0:8443"
+cpu_slots = "auto"
+min_free_disk_gib = 2
+max_input_bytes = 67108864
+stall_timeout_secs = 60
+max_attempt_secs = 3600
+# state_dir = "./worker-state"
+# temp_dir = "./worker-temp"
+# advertise_addr = "192.168.1.5:8443"
 
-[processing]
-segment_duration = 60.0
-temp_dir = "./temp"
+[media]
+codec = "svt-av1"
+crf = 28.0
+# preset = 6
+# pixel_format = "yuv420p10le"
+sub_gop_max_byte_ratio = 1.5
+sub_gop_max_frame_ratio = 2.0
+max_merged_frames = 600
+max_merged_bytes = 67108864
+
+[logging]
+level = "info"
+# dir = "./logs"

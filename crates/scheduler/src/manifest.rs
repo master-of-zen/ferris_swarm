@@ -1,0 +1,418 @@
+//! Durable job state. The job lock remains held through verification and final remux.
+
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ferris_swarm_domain::traits::SplitOptions;
+use ferris_swarm_domain::{
+    ChunkPlan, ChunkReceipt, DomainError, EncodeSpec, JobConfig, MediaPipeline, SPLITTER_VERSION,
+    ScanState, SourceMetadata,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
+use tokio::io::AsyncReadExt;
+use uuid::Uuid;
+
+use crate::ResumePolicy;
+
+#[derive(Debug)]
+struct Identity {
+    source: PathBuf,
+    output: PathBuf,
+    size: u64,
+    fingerprint: String,
+    key: String,
+}
+
+impl Identity {
+    fn read(source: &Path, output: &Path) -> io::Result<Self> {
+        const WINDOW: u64 = 64 * 1024;
+        let source = source.canonicalize()?;
+        let output = if output.try_exists()? {
+            output.canonicalize()?
+        } else {
+            let parent = output
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            fs::create_dir_all(parent)?;
+            parent.canonicalize()?.join(
+                output
+                    .file_name()
+                    .ok_or_else(|| io::Error::other("missing output filename"))?,
+            )
+        };
+        if source == output || output.is_dir() {
+            return Err(io::Error::other(
+                "output must be a file distinct from the source",
+            ));
+        }
+        let mut file = File::open(&source)?;
+        let size = file.metadata()?.len();
+        let mut sample = Vec::with_capacity((3 * WINDOW) as usize);
+        if size < 3 * WINDOW {
+            file.take(3 * WINDOW).read_to_end(&mut sample)?;
+        } else {
+            for offset in [0, (size - WINDOW) / 2, size - WINDOW] {
+                file.seek(SeekFrom::Start(offset))?;
+                let start = sample.len();
+                sample.resize(start + WINDOW as usize, 0);
+                file.read_exact(&mut sample[start..])?;
+            }
+        }
+        let digest = Sha256::digest(&sample);
+        let key = Sha256::new()
+            .chain_update(size.to_be_bytes())
+            .chain_update(digest)
+            .chain_update(output.as_os_str().as_encoded_bytes())
+            .finalize();
+        Ok(Self {
+            source,
+            output,
+            size,
+            fingerprint: hex::encode(digest),
+            key: hex::encode(key),
+        })
+    }
+}
+
+/// Computes the stable work directory name, independent of encoding flags.
+pub fn compute_job_key(source: &Path, output: &Path) -> Result<String, DomainError> {
+    Identity::read(source, output)
+        .map(|id| id.key)
+        .map_err(Into::into)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ChunkRecord {
+    pub plan: ChunkPlan,
+    pub output_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Manifest {
+    pub job_id: String,
+    pub source_path: PathBuf,
+    pub output_path: PathBuf,
+    source_size: u64,
+    source_fingerprint: String,
+    splitter_version: u32,
+    pub split_options: SplitOptions,
+    pub encode_spec: EncodeSpec,
+    pub locked_compatibility_hash: Option<String>,
+    pub scan_state: ScanState,
+    pub chunks: Vec<ChunkRecord>,
+}
+
+impl Manifest {
+    fn scanning_state(&self) -> ScanState {
+        let last = self.chunks.last().map(|r| &r.plan);
+        ScanState::Scanning {
+            last_emitted_chunk_id: last.map(|p| p.chunk_id),
+            last_emitted_end_frame: last.map_or(0, |p| p.end_frame),
+            last_emitted_end_pts_us: last.map_or(0, |p| p.trim_end_pts_us),
+        }
+    }
+
+    fn check_resume_compatibility(
+        &self,
+        id: &Identity,
+        cfg: &JobConfig,
+    ) -> Result<(), DomainError> {
+        if self.job_id != id.key
+            || self.output_path != id.output
+            || self.source_size != id.size
+            || self.source_fingerprint != id.fingerprint
+            || self.splitter_version != SPLITTER_VERSION
+            || self
+                .locked_compatibility_hash
+                .as_deref()
+                .is_none_or(str::is_empty)
+        {
+            return Err(DomainError::InvalidInput(
+                "incompatible manifest, use --fresh".into(),
+            ));
+        }
+        if cfg.resume_policy == ResumePolicy::Safe {
+            let diffs = self.encode_spec.diff(&cfg.spec);
+            if !diffs.is_empty() {
+                return Err(DomainError::ResumeSpecMismatch { diffs });
+            }
+        }
+        for (i, record) in self.chunks.iter().enumerate() {
+            check_plan(&self.chunks[..i], &record.plan)?;
+        }
+        let valid = match self.scan_state {
+            ScanState::Complete { total_chunks } => {
+                total_chunks > 0 && total_chunks as usize == self.chunks.len()
+            },
+            ScanState::Scanning { .. } => self.scan_state == self.scanning_state(),
+        };
+        if !valid {
+            return Err(DomainError::InvalidInput(
+                "inconsistent manifest scan state".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn append(&mut self, plan: ChunkPlan) -> Result<(), DomainError> {
+        check_plan(&self.chunks, &plan)?;
+        self.chunks.push(ChunkRecord {
+            plan,
+            output_sha256: None,
+        });
+        self.scan_state = self.scanning_state();
+        Ok(())
+    }
+
+    pub fn check_end(&self, total: u32, frames: u64) -> Result<(), DomainError> {
+        if total as usize != self.chunks.len()
+            || self
+                .chunks
+                .last()
+                .is_none_or(|r| r.plan.end_frame != frames)
+        {
+            return Err(DomainError::InvalidInput(
+                "scan does not cover the source exactly".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn check_plan(previous: &[ChunkRecord], plan: &ChunkPlan) -> Result<(), DomainError> {
+    // end_frame is exclusive. Replaying the splitter must produce the exact same next cut.
+    if plan.chunk_id as usize != previous.len()
+        || plan.start_frame != previous.last().map_or(0, |r| r.plan.end_frame)
+        || previous
+            .last()
+            .is_some_and(|r| r.plan.trim_end_pts_us != plan.trim_start_pts_us)
+        || plan.expected_frames == 0
+        || plan.end_frame.checked_sub(plan.start_frame) != Some(plan.expected_frames)
+    {
+        return Err(DomainError::InvalidInput(format!(
+            "non-contiguous scan at chunk {}",
+            plan.chunk_id
+        )));
+    }
+    Ok(())
+}
+
+/// Releases the job lock when the last owner finishes using the job directory.
+#[derive(Debug)]
+pub struct JobLock(File);
+
+impl Drop for JobLock {
+    fn drop(&mut self) {
+        // A concurrent subprocess launch can briefly inherit the descriptor before exec.
+        // Unlock explicitly so an immediate resume need not wait for that copy to close.
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "failed to unlock job");
+        }
+    }
+}
+
+/// Exclusive owner of one job's manifest, committed chunks and attempt logs.
+#[derive(Debug)]
+pub struct ManifestStore {
+    pub(crate) dir: PathBuf,
+    lock: Arc<JobLock>,
+    pub(crate) data: Manifest,
+}
+
+impl ManifestStore {
+    /// Acquires the same non-blocking lock used by a running job. Keep it alive while cleaning.
+    pub fn try_lock(dir: &Path) -> Result<JobLock, DomainError> {
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join(".lock"))?;
+        file.try_lock()
+            .map_err(|err| DomainError::Io(format!("cannot lock {}: {err}", dir.display())))?;
+        Ok(JobLock(file))
+    }
+
+    pub(crate) fn open(cfg: &JobConfig) -> Result<Self, DomainError> {
+        let id = Identity::read(&cfg.source_path, &cfg.output_path)?;
+        let dir = cfg.work_dir.join(&id.key);
+        fs::create_dir_all(&dir)?;
+        let dir = dir.canonicalize()?;
+        if id.source.starts_with(&dir) || id.output.starts_with(&dir) {
+            return Err(DomainError::InvalidInput(
+                "source and output must be outside the job directory".into(),
+            ));
+        }
+        let lock = Arc::new(Self::try_lock(&dir)?);
+        let path = dir.join("manifest.json");
+        let data = if cfg.resume_policy != ResumePolicy::Fresh && path.try_exists()? {
+            let bytes = fs::read(&path)?;
+            let mut saved: Manifest = serde_json::from_slice(&bytes)
+                .map_err(|e| DomainError::InvalidInput(format!("invalid manifest: {e}")))?;
+            saved.check_resume_compatibility(&id, cfg)?;
+            saved.source_path = id.source;
+            saved
+        } else {
+            Manifest {
+                job_id: id.key,
+                source_path: id.source,
+                output_path: id.output,
+                source_size: id.size,
+                source_fingerprint: id.fingerprint,
+                splitter_version: SPLITTER_VERSION,
+                encode_spec: cfg.spec.clone(),
+                locked_compatibility_hash: None,
+                split_options: SplitOptions {
+                    resume_after_frame: None,
+                    sub_gop_max_byte_ratio: cfg.sub_gop_max_byte_ratio,
+                    sub_gop_max_frame_ratio: cfg.sub_gop_max_frame_ratio,
+                    max_merged_frames: cfg.max_merged_frames,
+                    max_merged_bytes: cfg.max_merged_bytes,
+                },
+                scan_state: ScanState::Scanning {
+                    last_emitted_chunk_id: None,
+                    last_emitted_end_frame: 0,
+                    last_emitted_end_pts_us: 0,
+                },
+                chunks: Vec::new(),
+            }
+        };
+        data.encode_spec.validate()?;
+        Ok(Self { dir, lock, data })
+    }
+
+    pub(crate) async fn flush(&self) -> Result<(), DomainError> {
+        let data = self.data.clone();
+        let dir = self.dir.clone();
+        let lock = self.lock.clone();
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            // Keep the lock even if the caller drops the future while fsync is pending.
+            let _lock = lock;
+            let mut tmp = NamedTempFile::new_in(&dir)?;
+            serde_json::to_writer(&mut tmp, &data)?;
+            tmp.flush()?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(dir.join("manifest.json"))?;
+            #[cfg(unix)]
+            File::open(dir)?.sync_all()?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| DomainError::Io(e.to_string()))?
+        .map_err(Into::into)
+    }
+
+    pub(crate) async fn prepare(&mut self, fresh: bool) -> Result<(), DomainError> {
+        for name in ["attempts", "chunks", "logs"] {
+            let path = self.dir.join(name);
+            if fresh || name == "attempts" {
+                match tokio::fs::remove_dir_all(&path).await {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            tokio::fs::create_dir_all(path).await?;
+        }
+        for record in &mut self.data.chunks {
+            if let Some(expected) = &record.output_sha256 {
+                let path = chunk_path(&self.dir, record.plan.chunk_id);
+                match hash_file(&path).await {
+                    Ok((_, actual)) if actual == *expected => (),
+                    Ok(_) => record.output_sha256 = None,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => record.output_sha256 = None,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn log_failure(
+        &self,
+        chunk: u32,
+        attempt: Uuid,
+        error: &DomainError,
+    ) -> Result<(), DomainError> {
+        let path = self.dir.join("logs").join(format!("{chunk}_{attempt}.log"));
+        let detail = match error {
+            DomainError::EncodeFailed { stderr_tail, .. } => format!("{error}\n{stderr_tail}"),
+            _ => error.to_string(),
+        };
+        tokio::fs::write(path, detail).await.map_err(Into::into)
+    }
+}
+
+pub(crate) fn chunk_path(dir: &Path, id: u32) -> PathBuf {
+    dir.join("chunks").join(format!("{id}.mkv"))
+}
+
+async fn hash_file(path: &Path) -> io::Result<(u64, String)> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; 65536];
+    let mut size = 0;
+    loop {
+        let count = file.read(&mut buf).await?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buf[..count]);
+        size += count as u64;
+    }
+    Ok((size, hex::encode(hash.finalize())))
+}
+
+pub(crate) async fn commit_chunk_part(
+    media: &dyn MediaPipeline,
+    part: &Path,
+    destination: &Path,
+    plan: &ChunkPlan,
+    spec: &EncodeSpec,
+    meta: &SourceMetadata,
+    receipt: &ChunkReceipt,
+) -> Result<(), DomainError> {
+    let (size, hash) = hash_file(part).await?;
+    if size == 0
+        || size != receipt.encoded_bytes
+        || hash != receipt.output_sha256
+        || receipt.encoded_frames != plan.expected_frames
+    {
+        return Err(DomainError::ChunkVerificationFailed {
+            chunk_id: plan.chunk_id,
+            reason: "encoded bytes, hash or frames differ from receipt".into(),
+        });
+    }
+    let info = media.verify_encoded_chunk(part, plan, spec, meta).await?;
+    if info.frame_count != plan.expected_frames {
+        return Err(DomainError::ChunkVerificationFailed {
+            chunk_id: plan.chunk_id,
+            reason: "incorrect frame count".into(),
+        });
+    }
+    // No cancellation point between publishing the file and recording its hash in the dispatcher.
+    fs::rename(part, destination).map_err(Into::into)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_descriptor_does_not_hold_a_finished_jobs_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = ManifestStore::try_lock(dir.path()).unwrap();
+        let inherited = owner.0.try_clone().unwrap();
+        assert!(ManifestStore::try_lock(dir.path()).is_err());
+        drop(owner);
+        let resumed = ManifestStore::try_lock(dir.path()).unwrap();
+        drop(inherited);
+        assert!(ManifestStore::try_lock(dir.path()).is_err());
+        drop(resumed);
+    }
+}

@@ -1,31 +1,18 @@
-FROM rust:1.87-alpine3.20 AS builder
+FROM rust:1.95-alpine3.23 AS builder
+RUN apk add --no-cache build-base cmake musl-dev pkgconf perl
+WORKDIR /src
+COPY Cargo.toml Cargo.lock config.toml ./
+COPY crates ./crates
+RUN cargo build --release --bin ferris-swarm --locked
 
-
-RUN apk add --no-cache \
-    protobuf-dev \
-    pkgconf \
-    musl-dev \
-    build-base
-
-WORKDIR /usr/src/ferris_swarm
-COPY . .
-
-RUN cargo build --release --bin ferris_swarm_node --locked
-RUN cargo build --release --bin ferris_swarm_client --locked
-
-FROM jrottenberg/ffmpeg:6.1-alpine AS runtime
-
+FROM alpine:3.23
+RUN apk add --no-cache ffmpeg ca-certificates libgcc \
+    && adduser -D -h /data swarm
 WORKDIR /app
-
-COPY --from=builder /usr/src/ferris_swarm/target/release/ferris_swarm_node /usr/local/bin/ferris_swarm_node
-COPY --from=builder /usr/src/ferris_swarm/target/release/ferris_swarm_client /usr/local/bin/ferris_swarm_client
-
+COPY --from=builder /src/target/release/ferris-swarm /usr/local/bin/ferris-swarm
 COPY config.toml /app/config.toml
-
-COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
-
-EXPOSE 50051
-
-ENTRYPOINT ["entrypoint.sh"]
-CMD ["node"]
+ENV HOME=/data
+USER swarm
+EXPOSE 8443/tcp
+ENTRYPOINT ["ferris-swarm"]
+CMD ["worker", "--config", "/app/config.toml"]

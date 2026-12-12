@@ -1,0 +1,14 @@
+**
+!Cargo.toml
+!Cargo.lock
+!config.toml
+!crates/
+!crates/domain/
+!crates/media/
+!crates/worker/
+!crates/transport/
+!crates/scheduler/
+!crates/cli/
+!crates/*/Cargo.toml
+!crates/*/src/
+!crates/*/src/**
