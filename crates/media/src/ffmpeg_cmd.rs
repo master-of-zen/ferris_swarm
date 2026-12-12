@@ -14,6 +14,20 @@ const MAX_OUTPUT_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// timestamp quantization without crossing into the preceding frame (safe up to 300 fps).
 const MATROSKA_PTS_MARGIN_US: i64 = 1_500;
 
+/// SVT-AV1 uses parallelism levels for `lp`. Apply the encoder's core-count
+/// bands to the slot budget. Zero would let every slot size for the whole host.
+/// https://gitlab.com/AOMediaCodec/SVT-AV1/-/merge_requests/2315
+fn svt_parallelism_level(threads: u32) -> u32 {
+    match threads {
+        0..=1 => 1,
+        2 => 2,
+        3..=5 => 3,
+        6..=11 => 4,
+        12..=23 => 5,
+        _ => 6,
+    }
+}
+
 /// Compiles a validated [`EncodeSpec`] and [`ChunkPlan`] into an `ffmpeg` argument list.
 ///
 /// Always begins with `-nostdin -y -protocol_whitelist file,pipe`. When `is_local_slice` is
@@ -159,7 +173,7 @@ pub fn build_encode_argv(
         Codec::SvtAv1 => {
             argv.push("-preset".to_string());
             argv.push(preset.to_string());
-            let mut params = vec![format!("lp={threads}")];
+            let mut params = vec![format!("lp={}", svt_parallelism_level(threads))];
             if !spec.codec_options.contains_key("enable-overlays") {
                 params.push("enable-overlays=0".to_string());
             }
@@ -288,6 +302,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn svt_parallelism_scales_with_slot_budget() {
+        let budgets = [0, 1, 2, 3, 5, 6, 7, 11, 12, 14, 23, 24, u32::MAX];
+        assert_eq!(
+            budgets.map(svt_parallelism_level),
+            [1, 1, 2, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6]
+        );
+    }
+
+    #[test]
     fn remote_argv_forces_matroska_and_protocol_whitelist() {
         let plan = ChunkPlan {
             chunk_id: 1,
@@ -363,13 +386,17 @@ mod tests {
             &plan,
             &spec,
             "1:1",
-            2,
+            7,
             500_000,
             Path::new("/tmp/out.mkv"),
         )
         .expect("valid local argv");
 
         assert!(argv.windows(2).any(|w| w == ["-ss", "4.950000"]));
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-svtav1-params", "lp=4:enable-overlays=0"])
+        );
         assert!(argv.iter().any(|arg| arg.contains("trim=start=4.998500")));
         assert!(argv.iter().any(|arg| arg == "-copyts"));
         assert!(argv.windows(2).any(|w| w == ["-fps_mode", "passthrough"]));

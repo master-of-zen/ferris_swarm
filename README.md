@@ -49,6 +49,8 @@ ferris-swarm encode input.mkv distributed.mkv --local auto
 
 Repeat `--peer https://host:8443` to select specific saved endpoints. For an unsaved endpoint, supply `FERRIS_SWARM_TOKEN` and a publicly trusted TLS certificate. LAN discovery can refresh pinned peer addresses. Unknown peers appear as unpaired. Use `--no-mdns` for static networks. Workers own their CPU slots, reject oversized uploads and tell saturated clients when to retry.
 
+Each worker divides the host's physical core count across its slots. For SVT-AV1, Ferris Swarm converts each slot's budget to a [parallelism level](https://gitlab.com/AOMediaCodec/SVT-AV1/-/merge_requests/2315) from 1 to 6. The level guides thread and buffer allocation. Actual thread counts can exceed the budget. Run one worker per host to avoid having several processes each budget for the entire CPU.
+
 ## Resume and cleanup
 
 Press Ctrl+C to cancel. Run the same encode command again to reuse verified chunks. A settings mismatch prints the differences and exits with code 5. Use `--resume` to keep the saved settings or `--fresh` to discard that job's progress and start over. The job also retains the original encoder compatibility fingerprint. If the available encoder builds change, restore a matching worker or start fresh.
