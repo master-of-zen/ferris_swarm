@@ -55,7 +55,7 @@ fn digest(bytes: &[u8]) -> String {
 
 struct Media {
     count: u32,
-    pause_after_first: AtomicBool,
+    pause_after: AtomicU32,
     scans: Mutex<Vec<Option<u64>>>,
     stages: AtomicU32,
     reject: AtomicBool,
@@ -65,7 +65,7 @@ impl Media {
     fn new(count: u32) -> Arc<Self> {
         Arc::new(Self {
             count,
-            pause_after_first: AtomicBool::new(false),
+            pause_after: AtomicU32::new(0),
             scans: Mutex::default(),
             stages: AtomicU32::new(0),
             reject: AtomicBool::new(false),
@@ -124,7 +124,7 @@ impl MediaPipeline for Media {
                     merge_count: 1,
                 })
                 .await?;
-                if id == 0 && self.pause_after_first.swap(false, Ordering::SeqCst) {
+                if id + 1 == self.pause_after.load(Ordering::SeqCst) {
                     std::future::pending::<()>().await;
                 }
             }
@@ -200,6 +200,7 @@ impl MediaPipeline for Media {
 #[derive(Clone, Copy)]
 enum Outcome {
     Success,
+    Slow,
     Busy,
     Transient,
     Deterministic,
@@ -212,6 +213,8 @@ struct Worker {
     version: &'static str,
     slots: u32,
     probes: AtomicU32,
+    failed_reprobes: AtomicU32,
+    changed_encoder: AtomicBool,
     busy_on_second_probe: AtomicBool,
     attempts: Mutex<Vec<(u32, RateControl)>>,
     outcomes: Mutex<VecDeque<Outcome>>,
@@ -233,6 +236,8 @@ impl Worker {
             version,
             slots,
             probes: AtomicU32::new(0),
+            failed_reprobes: AtomicU32::new(0),
+            changed_encoder: AtomicBool::new(false),
             busy_on_second_probe: AtomicBool::new(false),
             attempts: Mutex::default(),
             outcomes: Mutex::new(outcomes.iter().copied().collect()),
@@ -268,6 +273,14 @@ impl ChunkExecutor for Worker {
     fn capabilities(&self) -> BoxFuture<'_, Result<CapabilitiesResponse, DomainError>> {
         Box::pin(async move {
             let call = self.probes.fetch_add(1, Ordering::SeqCst);
+            if call > 0 && call <= self.failed_reprobes.load(Ordering::SeqCst) {
+                return Err(DomainError::Transport("offline".into()));
+            }
+            let version = if call > 0 && self.changed_encoder.load(Ordering::SeqCst) {
+                "different"
+            } else {
+                self.version
+            };
             let free = if call == 1 && self.busy_on_second_probe.load(Ordering::SeqCst) {
                 0
             } else {
@@ -278,7 +291,7 @@ impl ChunkExecutor for Worker {
                     worker_id: self.id.into(),
                     proto_version: PROTOCOL_VERSION.into(),
                     ffmpeg_version: "7.1".into(),
-                    encoder_versions: BTreeMap::from([(Codec::X264, self.version.into())]),
+                    encoder_versions: BTreeMap::from([(Codec::X264, version.into())]),
                     pixel_formats: vec![PixelFormat::Yuv420p],
                     cpu_pool: PoolCapacity {
                         total_slots: self.slots,
@@ -328,6 +341,7 @@ impl ChunkExecutor for Worker {
                 .pop_front()
                 .unwrap_or(Outcome::Success);
             match outcome {
+                Outcome::Slow => tokio::time::sleep(Duration::from_secs(1)).await,
                 Outcome::Busy => return Err(DomainError::WorkerSaturated(self.capacity(0))),
                 Outcome::Transient => {
                     tokio::task::yield_now().await;
@@ -433,7 +447,7 @@ async fn dispatches_during_scan_and_resumes_from_exclusive_boundary() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = config(tmp.path());
     let media = Media::new(3);
-    media.pause_after_first.store(true, Ordering::SeqCst);
+    media.pause_after.store(1, Ordering::SeqCst);
     let local = Worker::new("local", &[]);
     let runner = JobRunner::new(media.clone(), vec![local.clone()]);
     interrupt(&runner, &cfg, |e| {
@@ -446,6 +460,94 @@ async fn dispatches_during_scan_and_resumes_from_exclusive_boundary() {
     assert_eq!(local.ids(), [0, 1, 2]);
     assert_eq!(media.stages.load(Ordering::SeqCst), 0);
     assert_eq!(fs::read(&cfg.output_path).unwrap(), b"012");
+}
+
+#[tokio::test]
+async fn abrupt_client_loss_after_completion_reuses_chunks_between_manifest_flushes() {
+    use std::io::Write;
+
+    for scanning in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = config(tmp.path());
+        let media = Media::new(3);
+        if scanning {
+            media.pause_after.store(2, Ordering::SeqCst);
+        }
+        // Chunk 1 finishes before chunk 0. Replay must recover both plans, but
+        // credit only the verified file for chunk 1.
+        let worker = Worker::with_version(
+            "remote",
+            "1",
+            2,
+            &[Outcome::Hang, Outcome::Success, Outcome::Hang],
+        );
+        let runner = JobRunner::new(media.clone(), vec![worker.clone()]);
+        let completed = Arc::new(tokio::sync::Notify::new());
+        let wake = completed.clone();
+        let emit = Arc::new(move |event| {
+            if matches!(event, JobEvent::ChunkCompleted { .. }) {
+                wake.notify_one();
+            }
+        });
+        // Drop the future without cancellation or the dispatcher's shutdown flush.
+        tokio::select! {
+            () = completed.notified() => {}
+            result = runner.run(cfg.clone(), emit, CancellationToken::new()) => panic!("{result:?}"),
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("no completion"),
+        }
+        let dir = job_dir(&cfg);
+        let journal = dir.join("chunks/commits.jsonl");
+        // A torn next entry must leave the preceding commit intact.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .unwrap()
+            .write_all(b"{\"chunk_id\":1")
+            .unwrap();
+        worker.outcomes.lock().unwrap().clear();
+        let already_issued = worker.ids().len();
+        run(&runner, &cfg).await.unwrap();
+        let mut resumed = worker.ids()[already_issued..].to_vec();
+        resumed.sort_unstable();
+        assert_eq!(resumed, [0, 2]);
+        if scanning {
+            assert_eq!(*media.scans.lock().unwrap(), [None, Some(48)]);
+        }
+        assert!(!journal.exists());
+        assert_eq!(fs::read(&cfg.output_path).unwrap(), b"012");
+    }
+}
+
+#[tokio::test]
+async fn replay_is_idempotent_checks_files_and_rejects_conflicting_plans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = config(tmp.path());
+    let worker = Worker::new("remote", &[]);
+    let runner = JobRunner::new(Media::new(2), vec![worker.clone()]);
+    run(&runner, &cfg).await.unwrap();
+    let dir = job_dir(&cfg);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+    let mut record = saved["chunks"][0].clone();
+    let journal = dir.join("chunks/commits.jsonl");
+    // Simulate a crash between publishing the snapshot and removing the old log.
+    fs::write(&journal, format!("{record}\n")).unwrap();
+    run(&runner, &cfg).await.unwrap();
+    assert_eq!(worker.ids(), [0, 1]);
+    assert!(!journal.exists());
+    fs::write(&journal, format!("{record}\n")).unwrap();
+    fs::write(dir.join("chunks/0.mkv"), b"bad").unwrap();
+    run(&runner, &cfg).await.unwrap();
+    assert_eq!(worker.ids(), [0, 1, 0]);
+    record["plan"]["start_frame"] = 1.into();
+    fs::write(&journal, format!("{record}\n")).unwrap();
+    assert!(matches!(
+        run(&runner, &cfg).await,
+        Err(DomainError::InvalidInput(_))
+    ));
+    cfg.resume_policy = ResumePolicy::Fresh;
+    run(&runner, &cfg).await.unwrap();
+    assert_eq!(worker.ids(), [0, 1, 0, 0, 1]);
 }
 
 #[tokio::test]
@@ -514,6 +616,116 @@ async fn idle_peer_receives_retry_after_scan_ends() {
     run(&runner, &cfg).await.unwrap();
     assert_eq!(a.ids(), [0]);
     assert_eq!(b.ids(), [0]);
+}
+
+#[tokio::test]
+async fn lost_peer_while_other_slot_is_occupied_does_not_consume_chunk_retries() {
+    for fault in [Outcome::Transient, Outcome::Busy] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config(tmp.path());
+        cfg.max_chunk_retries = 2;
+        let lost = Worker::new("a", &[fault, Outcome::Transient]);
+        lost.failed_reprobes.store(u32::MAX, Ordering::SeqCst);
+        let survivor = Worker::new("b", &[Outcome::Slow]);
+        let media = Media::new(2);
+        let runner = JobRunner::new(media.clone(), vec![lost.clone(), survivor.clone()]);
+        run(&runner, &cfg).await.unwrap();
+        assert_eq!(lost.ids(), [0]);
+        assert!(lost.probes.load(Ordering::SeqCst) > 1);
+        assert_eq!(survivor.ids(), [1, 0]);
+        assert_eq!(media.stages.load(Ordering::SeqCst), 3);
+        assert_eq!(fs::read(&cfg.output_path).unwrap(), b"01");
+    }
+}
+
+#[tokio::test]
+async fn transient_probe_failure_recovers_without_an_extra_upload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = config(tmp.path());
+    let worker = Worker::new("remote", &[Outcome::Transient]);
+    worker.failed_reprobes.store(1, Ordering::SeqCst);
+    let runner = JobRunner::new(Media::new(1), vec![worker.clone()]);
+    run(&runner, &cfg).await.unwrap();
+    assert_eq!(worker.ids(), [0, 0]);
+    assert_eq!(worker.probes.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn simultaneous_stream_failures_share_a_single_reprobe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = config(tmp.path());
+    let worker = Worker::with_version("remote", "1", 3, &[Outcome::Transient; 3]);
+    let runner = JobRunner::new(Media::new(3), vec![worker.clone()]);
+    run(&runner, &cfg).await.unwrap();
+    let mut ids = worker.ids();
+    ids.sort_unstable();
+    assert_eq!(ids, [0, 0, 1, 1, 2, 2]);
+    assert_eq!(worker.probes.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn cancellation_during_backoff_and_changed_encoder_never_trigger_reuploads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = config(tmp.path());
+    let worker = Worker::new("remote", &[Outcome::Transient; 2]);
+    let runner = JobRunner::new(Media::new(1), vec![worker.clone()]);
+    interrupt(&runner, &cfg, |event| {
+        matches!(
+            event,
+            JobEvent::WorkerUnavailable {
+                retry_in_ms: Some(_),
+                ..
+            }
+        )
+    })
+    .await;
+    assert_eq!(worker.probes.load(Ordering::SeqCst), 1);
+    assert_eq!(worker.ids(), [0]);
+    worker.probes.store(0, Ordering::SeqCst);
+    worker.changed_encoder.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        run(&runner, &cfg).await,
+        Err(DomainError::IncompatibleCohort(_))
+    ));
+    assert_eq!(worker.probes.load(Ordering::SeqCst), 2);
+    assert_eq!(worker.ids(), [0, 0]);
+    assert!(!cfg.output_path.exists());
+}
+
+#[tokio::test]
+async fn healthy_probe_alone_does_not_send_a_failed_upload_back_to_the_same_peer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = config(tmp.path());
+    cfg.max_chunk_retries = 2;
+    let broken = Worker::new("a", &[Outcome::Transient; 2]);
+    let healthy = Worker::new("b", &[Outcome::Slow]);
+    let runner = JobRunner::new(Media::new(2), vec![broken.clone(), healthy.clone()]);
+    run(&runner, &cfg).await.unwrap();
+    assert_eq!(broken.ids(), [0]);
+    assert_eq!(healthy.ids(), [1, 0]);
+}
+
+#[tokio::test]
+async fn full_outage_stops_after_bounded_probes_and_preserves_completed_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = config(tmp.path());
+    let worker = Worker::new("remote", &[Outcome::Success, Outcome::Transient]);
+    worker.failed_reprobes.store(u32::MAX, Ordering::SeqCst);
+    let runner = JobRunner::new(Media::new(4), vec![worker.clone()]);
+    assert!(matches!(
+        run(&runner, &cfg).await,
+        Err(DomainError::Transport(_))
+    ));
+    assert_eq!(worker.ids(), [0, 1]);
+    assert_eq!(
+        worker.probes.load(Ordering::SeqCst),
+        1 + cfg.max_chunk_retries
+    );
+    assert!(!cfg.output_path.exists());
+    worker.failed_reprobes.store(0, Ordering::SeqCst);
+    run(&runner, &cfg).await.unwrap();
+    assert_eq!(worker.ids(), [0, 1, 1, 2, 3]);
+    assert_eq!(fs::read(&cfg.output_path).unwrap(), b"0123");
 }
 
 #[tokio::test]

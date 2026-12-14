@@ -60,6 +60,7 @@ impl Dashboard {
                 Some(worker_id)
             },
             JobEvent::ChunkDispatched { worker_id, .. }
+            | JobEvent::WorkerUnavailable { worker_id, .. }
             | JobEvent::WorkerBusy { worker_id, .. } => Some(worker_id),
             JobEvent::ScanComplete { total_chunks } => {
                 self.overall.set_length(u64::from(*total_chunks));
@@ -153,6 +154,13 @@ pub fn renderer(mode: Progress) -> JobEventCallback {
                 "{worker_id} busy {}/{total_slots} slots — waiting {wait_ms} ms",
                 total_slots.saturating_sub(*free_slots)
             ),
+            JobEvent::WorkerUnavailable {
+                worker_id,
+                retry_in_ms,
+            } => match retry_in_ms {
+                Some(ms) => format!("{worker_id} unreachable · checking again in {ms} ms"),
+                None => format!("{worker_id} offline · excluded for this run"),
+            },
             JobEvent::ChunkCompleted {
                 completed_chunks,
                 known_total_chunks,

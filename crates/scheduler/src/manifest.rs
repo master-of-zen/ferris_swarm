@@ -18,6 +18,9 @@ use uuid::Uuid;
 
 use crate::ResumePolicy;
 
+// Stored alongside the chunks so --fresh discards both together.
+const COMMIT_LOG: &str = "chunks/commits.jsonl";
+
 #[derive(Debug)]
 struct Identity {
     source: PathBuf,
@@ -108,6 +111,36 @@ pub(crate) struct Manifest {
 }
 
 impl Manifest {
+    /// Replay verified completions since the last snapshot. A crash after publishing
+    /// the snapshot but before removing the log can leave the same records in both.
+    fn replay_commits(&mut self, dir: &Path) -> Result<(), DomainError> {
+        let bytes = match fs::read(dir.join(COMMIT_LOG)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        for line in bytes.split_inclusive(|b| *b == b'\n') {
+            if !line.ends_with(b"\n") {
+                break; // Incomplete final write, never acknowledged to the caller.
+            }
+            let record: ChunkRecord = serde_json::from_slice(line)
+                .map_err(|e| DomainError::InvalidInput(format!("invalid chunk commit: {e}")))?;
+            let id = record.plan.chunk_id as usize;
+            if id == self.chunks.len() && matches!(self.scan_state, ScanState::Scanning { .. }) {
+                self.append(record.plan)?;
+            } else if self.chunks.get(id).is_none_or(|r| r.plan != record.plan) {
+                return Err(DomainError::InvalidInput(
+                    "chunk commit does not match scan".into(),
+                ));
+            }
+            if record.output_sha256.is_some() {
+                // prepare() re-hashes these files just like all other saved chunks.
+                self.chunks[id].output_sha256 = record.output_sha256;
+            }
+        }
+        Ok(())
+    }
+
     fn scanning_state(&self) -> ScanState {
         let last = self.chunks.last().map(|r| &r.plan);
         ScanState::Scanning {
@@ -222,6 +255,7 @@ pub struct ManifestStore {
     pub(crate) dir: PathBuf,
     lock: Arc<JobLock>,
     pub(crate) data: Manifest,
+    recorded_plans: usize,
 }
 
 impl ManifestStore {
@@ -255,6 +289,7 @@ impl ManifestStore {
             let mut saved: Manifest = serde_json::from_slice(&bytes)
                 .map_err(|e| DomainError::InvalidInput(format!("invalid manifest: {e}")))?;
             saved.check_resume_compatibility(&id, cfg)?;
+            saved.replay_commits(&dir)?;
             saved.source_path = id.source;
             saved
         } else {
@@ -283,10 +318,42 @@ impl ManifestStore {
             }
         };
         data.encode_spec.validate()?;
-        Ok(Self { dir, lock, data })
+        Ok(Self {
+            dir,
+            lock,
+            recorded_plans: data.chunks.len(),
+            data,
+        })
     }
 
-    pub(crate) async fn flush(&self) -> Result<(), DomainError> {
+    /// Persist just the completed record and any missing scan prefix. A later chunk
+    /// can finish first, so include preceding plans without marking them as encoded.
+    pub(crate) async fn complete(&mut self, chunk: u32, hash: String) -> Result<(), DomainError> {
+        let id = chunk as usize;
+        let mut bytes = Vec::new();
+        let mut completed = self.data.chunks[id].clone();
+        completed.output_sha256 = Some(hash);
+        let start = self.recorded_plans.min(id);
+        for record in self.data.chunks[start..id].iter().chain([&completed]) {
+            serde_json::to_writer(&mut bytes, record).map_err(io::Error::other)?;
+            bytes.push(b'\n');
+        }
+        let path = self.dir.join(COMMIT_LOG);
+        let lock = self.lock.clone();
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            let _lock = lock;
+            let mut log = File::options().append(true).create(true).open(path)?;
+            log.write_all(&bytes)?;
+            log.sync_data()
+        })
+        .await
+        .map_err(|e| DomainError::Io(e.to_string()))??;
+        self.recorded_plans = self.recorded_plans.max(id + 1);
+        self.data.chunks[id] = completed;
+        Ok(())
+    }
+
+    pub(crate) async fn flush(&mut self) -> Result<(), DomainError> {
         let data = self.data.clone();
         let dir = self.dir.clone();
         let lock = self.lock.clone();
@@ -294,17 +361,24 @@ impl ManifestStore {
             // Keep the lock even if the caller drops the future while fsync is pending.
             let _lock = lock;
             let mut tmp = NamedTempFile::new_in(&dir)?;
-            serde_json::to_writer(&mut tmp, &data)?;
-            tmp.flush()?;
+            {
+                let mut writer = io::BufWriter::new(&mut tmp);
+                serde_json::to_writer(&mut writer, &data)?;
+                writer.flush()?;
+            }
             tmp.as_file().sync_all()?;
             tmp.persist(dir.join("manifest.json"))?;
             #[cfg(unix)]
-            File::open(dir)?.sync_all()?;
-            Ok(())
+            File::open(&dir)?.sync_all()?;
+            match fs::remove_file(dir.join(COMMIT_LOG)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            }
         })
         .await
-        .map_err(|e| DomainError::Io(e.to_string()))?
-        .map_err(Into::into)
+        .map_err(|e| DomainError::Io(e.to_string()))??;
+        self.recorded_plans = self.data.chunks.len();
+        Ok(())
     }
 
     pub(crate) async fn prepare(&mut self, fresh: bool) -> Result<(), DomainError> {

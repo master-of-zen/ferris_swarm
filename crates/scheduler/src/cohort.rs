@@ -14,11 +14,18 @@ use crate::JobEventCallback;
 
 pub(crate) type Executor = Arc<dyn ChunkExecutor>;
 
+#[derive(PartialEq, Eq)]
+pub(crate) enum WorkerState {
+    Ready,
+    Polling,
+    Offline,
+}
+
 pub(crate) struct Worker {
     pub executor: Executor,
     pub caps: CapabilitiesResponse,
     pub in_flight: u32,
-    pub cooling: bool,
+    pub state: WorkerState,
 }
 
 pub(crate) async fn probe(worker: &dyn ChunkExecutor) -> Result<CapabilitiesResponse, DomainError> {
@@ -83,7 +90,7 @@ pub(crate) async fn select(
                         executor: executor.clone(),
                         caps,
                         in_flight: 0,
-                        cooling: false,
+                        state: WorkerState::Ready,
                     },
                 ));
             },

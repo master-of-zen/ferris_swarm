@@ -263,6 +263,11 @@ pub enum JobEvent {
         total_slots: u32,
         wait_ms: u64,
     },
+    /// A lost connection is being checked, or the peer was retired for this run.
+    WorkerUnavailable {
+        worker_id: String,
+        retry_in_ms: Option<u64>,
+    },
     ChunkCompleted {
         chunk_id: u32,
         worker_id: String,

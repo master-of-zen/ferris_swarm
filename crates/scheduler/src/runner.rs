@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use ferris_swarm_domain::traits::ChunkPlanCallback;
 use ferris_swarm_domain::{
-    CapabilitiesResponse, ChunkPayload, ChunkPlan, ChunkReceipt, ChunkSliceRef, CorrelationIds,
-    DomainError, EncodeChunkRequest, EncodeSpec, JobConfig, JobEvent, MediaPipeline, ScanState,
-    SourceMetadata,
+    CapabilitiesResponse, CapacityHint, ChunkPayload, ChunkPlan, ChunkReceipt, ChunkSliceRef,
+    CorrelationIds, DomainError, EncodeChunkRequest, EncodeSpec, JobConfig, JobEvent,
+    MediaPipeline, ScanState, SourceMetadata,
 };
 use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::mpsc;
@@ -20,7 +20,7 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::ResumePolicy;
-use crate::cohort::{self, Executor, Worker};
+use crate::cohort::{self, Executor, Worker, WorkerState};
 use crate::manifest::{ManifestStore, chunk_path, commit_chunk_part};
 
 /// Receives pool diagnostics, live scan and encode progress, and completion events.
@@ -181,6 +181,24 @@ impl Pending {
         }
     }
 
+    fn allows(&self, index: usize, workers: &[Worker], active: usize) -> bool {
+        if active == 1 {
+            return true;
+        }
+        if self.deterministic_worker == Some(index) {
+            return false;
+        }
+        // A capability probe can succeed even when uploads keep failing. Wait for
+        // a different peer already processing work, but never wait on a failed
+        // connection or an externally saturated peer if we have a usable slot.
+        self.last_worker != Some(index)
+            || !workers.iter().enumerate().any(|(other, w)| {
+                other != index
+                    && self.deterministic_worker != Some(other)
+                    && w.state == WorkerState::Ready
+            })
+    }
+
     fn retry(&mut self, index: usize, count: usize, error: &DomainError, limit: u32) -> bool {
         self.failures += 1;
         self.last_worker = Some(index);
@@ -274,24 +292,31 @@ impl Job<'_> {
         tick.tick().await;
         let mut dirty = false;
         let mut cursor = 0;
+        let mut active = workers.len();
         while scanning || !ready.is_empty() || !running.is_empty() {
             if self.cancel.is_cancelled() {
                 return Err(DomainError::Cancelled);
             }
             for (index, w) in workers.iter_mut().enumerate() {
-                if !ready.is_empty() && !w.cooling && w.caps.capacity.free_slots == 0 {
-                    w.cooling = true;
-                    polls.push(self.wait_for_slot(index, w.executor.clone(), w.caps.clone()));
+                if !ready.is_empty()
+                    && w.state == WorkerState::Ready
+                    && w.caps.capacity.free_slots == 0
+                {
+                    w.state = WorkerState::Polling;
+                    polls.push(self.wait_for_slot(
+                        index,
+                        w.executor.clone(),
+                        Some(w.caps.capacity.clone()),
+                    ));
                 }
             }
-            while let Some(task) = ready.front() {
-                let Some(index) = choose_worker(&workers, cursor, task, scanning) else {
-                    break;
-                };
+            while let Some((position, index)) =
+                next_assignment(&workers, active, cursor, &ready, scanning)
+            {
                 cursor = (index + 1) % workers.len();
                 let worker = &mut workers[index];
                 worker.in_flight += 1;
-                let task = ready.pop_front().expect("checked queue front");
+                let task = ready.remove(position).expect("selected queued task");
                 let plan = store.data.chunks[task.id as usize].plan.clone();
                 let attempt_id = Uuid::new_v4();
                 let executor = worker.executor.clone();
@@ -334,18 +359,32 @@ impl Job<'_> {
                     (self.emit)(JobEvent::ScanComplete { total_chunks });
                 }
                 Some((index, caps)) = polls.next(), if !polls.is_empty() => {
-                    workers[index].caps = caps?;
-                    workers[index].cooling = false;
+                    let worker = &mut workers[index];
+                    match caps {
+                        Ok(caps) => {
+                            worker.caps = caps;
+                            worker.state = WorkerState::Ready;
+                        }
+                        Err(error @ DomainError::Transport(_)) => {
+                            worker.state = WorkerState::Offline;
+                            active -= 1;
+                            (self.emit)(JobEvent::WorkerUnavailable {
+                                worker_id: worker.executor.worker_id().into(),
+                                retry_in_ms: None,
+                            });
+                            if active == 0 { return Err(error); }
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 Some((mut task, index, attempt_id, result)) = running.next(), if !running.is_empty() => {
-                    let count = workers.len();
                     let worker = &mut workers[index];
                     worker.in_flight -= 1;
                     let worker_id = worker.executor.worker_id().to_owned();
                     let chunk_id = task.id;
                     match result {
                         Ok(receipt) => {
-                            store.data.chunks[chunk_id as usize].output_sha256 = Some(receipt.output_sha256);
+                            store.complete(chunk_id, receipt.output_sha256).await?;
                             dirty = true;
                             completed += 1;
                             (self.emit)(JobEvent::ChunkCompleted {
@@ -361,9 +400,15 @@ impl Job<'_> {
                         Err(error) => {
                             if self.cancel.is_cancelled() { return Err(DomainError::Cancelled); }
                             store.log_failure(chunk_id, attempt_id, &error).await?;
-                            let will_retry = task.retry(index, count, &error, self.max_attempts);
+                            let will_retry = task.retry(index, active, &error, self.max_attempts);
                             (self.emit)(JobEvent::ChunkFailed { chunk_id, worker_id, attempt: task.failures, reason: error.to_string(), will_retry });
                             if !will_retry { return Err(error); }
+                            // A broken HTTP/2 connection can fail every slot at once. Probe once
+                            // per worker before staging more video, leaving healthy slots free.
+                            if matches!(error, DomainError::Transport(_)) && worker.state == WorkerState::Ready {
+                                worker.state = WorkerState::Polling;
+                                polls.push(self.wait_for_slot(index, worker.executor.clone(), None));
+                            }
                             ready.push_back(task);
                         }
                     }
@@ -380,21 +425,37 @@ impl Job<'_> {
         &self,
         index: usize,
         executor: Executor,
-        mut caps: CapabilitiesResponse,
+        mut busy: Option<CapacityHint>,
     ) -> (usize, Result<CapabilitiesResponse, DomainError>) {
         let result = async {
+            let mut failures = 0;
             loop {
-                let hint = caps.capacity;
-                let wait_ms =
-                    hint.estimated_wait_ms.clamp(250, 10_000) * rand::random_range(75..=125) / 100;
-                (self.emit)(JobEvent::WorkerBusy {
-                    worker_id: executor.worker_id().into(),
-                    free_slots: hint.free_slots,
-                    total_slots: hint.total_slots,
-                    wait_ms,
+                let delay = busy.as_ref().map_or(250_u64 << failures, |hint| {
+                    hint.estimated_wait_ms.clamp(250, 10_000)
+                });
+                let wait_ms = delay * rand::random_range(75..=125) / 100;
+                let worker_id = executor.worker_id().into();
+                (self.emit)(match busy {
+                    Some(hint) => JobEvent::WorkerBusy {
+                        worker_id,
+                        free_slots: hint.free_slots,
+                        total_slots: hint.total_slots,
+                        wait_ms,
+                    },
+                    None => JobEvent::WorkerUnavailable {
+                        worker_id,
+                        retry_in_ms: Some(wait_ms),
+                    },
                 });
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                caps = cohort::probe(executor.as_ref()).await?;
+                let caps = match cohort::probe(executor.as_ref()).await {
+                    Err(DomainError::Transport(_)) if failures + 1 < self.max_attempts => {
+                        failures += 1;
+                        busy = None;
+                        continue;
+                    },
+                    result => result?,
+                };
                 if cohort::fingerprint(executor.as_ref(), &caps, self.spec)? != self.hash {
                     return Err(DomainError::IncompatibleCohort(
                         "worker fingerprint changed".into(),
@@ -403,6 +464,8 @@ impl Job<'_> {
                 if caps.capacity.free_slots > 0 {
                     return Ok(caps);
                 }
+                failures = 0;
+                busy = Some(caps.capacity);
             }
         }
         .await;
@@ -497,15 +560,21 @@ impl Job<'_> {
     }
 }
 
-fn choose_worker(
+/// Pick the earliest dispatchable chunk, breaking ties in round-robin order.
+/// A retry waiting for a specific peer must not block unrelated work.
+fn next_assignment(
     workers: &[Worker],
+    active: usize,
     cursor: usize,
-    task: &Pending,
+    ready: &VecDeque<Pending>,
     scanning: bool,
-) -> Option<usize> {
+) -> Option<(usize, usize)> {
+    if ready.is_empty() {
+        return None;
+    }
     (0..workers.len())
         .map(|offset| (cursor + offset) % workers.len())
-        .filter(|&index| {
+        .filter_map(|index| {
             let w = &workers[index];
             let reserved =
                 u32::from(scanning && w.executor.is_local() && w.caps.capacity.total_slots > 1);
@@ -514,9 +583,13 @@ fn choose_worker(
                 .capacity
                 .free_slots
                 .min(w.caps.capacity.total_slots.saturating_sub(reserved));
-            !w.cooling
-                && w.in_flight < limit
-                && (workers.len() == 1 || task.deterministic_worker != Some(index))
+            if w.state != WorkerState::Ready || w.in_flight >= limit {
+                return None;
+            }
+            ready
+                .iter()
+                .position(|task| task.allows(index, workers, active))
+                .map(|position| (position, index))
         })
-        .min_by_key(|&i| task.last_worker == Some(i))
+        .min_by_key(|&(position, _)| position)
 }

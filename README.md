@@ -53,7 +53,11 @@ Each worker divides the host's physical core count across its slots. For SVT-AV1
 
 ## Resume and cleanup
 
-Press Ctrl+C to cancel. Run the same encode command again to reuse verified chunks. A settings mismatch prints the differences and exits with code 5. Use `--resume` to keep the saved settings or `--fresh` to discard that job's progress and start over. The job also retains the original encoder compatibility fingerprint. If the available encoder builds change, restore a matching worker or start fresh.
+If a worker disconnects, the scheduler pauses uploads to that worker and checks its capacity and encoder compatibility. Other workers in the selected pool can finish interrupted chunks. In JSON progress, `worker_unavailable` gives the delay until the next check in `retry_in_ms`. A null delay means the worker is offline for the rest of this run. The client setting `max_chunk_retries` limits total attempts per chunk and consecutive failed connection checks separately (1–3, default 3). A busy response does not use a chunk attempt.
+
+If every worker goes offline, the client exits with code 1. Restore a matching worker and rerun the same encode command. You can also press Ctrl+C and resume this way. The client records verified chunks before reporting completion and rechecks their hashes on restart, even after an abrupt client exit.
+
+A settings mismatch prints the differences and exits with code 5. Use `--resume` to keep the saved settings or `--fresh` to discard that job's progress and start over. The job also retains the original encoder compatibility fingerprint. If the available encoder builds change, restore a matching worker or start fresh.
 
 ```sh
 ferris-swarm encode input.mkv output.mkv --resume
@@ -111,3 +115,24 @@ The unified binary replaces the old gRPC client, node and constellation executab
 | 130 | Cancelled by Ctrl+C or SIGTERM on Unix |
 
 Run `cargo test --workspace --locked` with FFmpeg including libx264 and libsvtav1, ffprobe and permission to bind loopback sockets. The transport and CLI tests start isolated workers on ephemeral ports.
+
+## Test recovery on one machine
+
+On Unix with Python 3.11 or newer, run the release CLI against temporary workers. The test uses loopback, disables discovery and keeps pairing data in temporary directories. It stops only the process groups it starts.
+
+```sh
+cargo build --release --locked --bin ferris-swarm
+python3 scripts/check_recovery.py
+```
+
+Run specific cases by appending their names, for example `python3 scripts/check_recovery.py crash client`. The test uses x264 by default. To check another installed encoder, run `python3 scripts/check_recovery.py --codec svt-av1 crash` or select `x265` or `aom-av1`.
+
+| Case | Fault and expected recovery |
+| --- | --- |
+| `crash` | Kill one worker and delay the other for three seconds. The survivor finishes the job. |
+| `upload`, `download` | Cut an encrypted connection during a transfer. Only the interrupted chunk retries. |
+| `stall` | Stop forwarding traffic until HTTP/2 times out. The client reconnects. |
+| `outage` | Kill the only worker. Restart it and rerun the encode with saved chunks. |
+| `client` | Kill the client after its first completion. Restart it and check that the completed file stays unchanged. |
+
+Each case checks chunk hashes, frame count, per-frame brightness differences, duration, AAC payload and cleanup of temporary attempts.
