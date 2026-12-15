@@ -23,6 +23,12 @@ ferris-swarm encode --help
 
 Supported codecs are `svt-av1`, `aom-av1`, `x265` and `x264`. Each accepts a validated set of options in [spec.rs](crates/domain/src/spec.rs). Use `--progress plain` for line output or `--progress json` for one JSON event per line on stdout. Diagnostics go to stderr.
 
+## Web UI prototype
+
+Open [docs/designs/web-ui.html](docs/designs/web-ui.html) from a local checkout in a browser. Select **Demo** to advance the simulated queue. Select a machine and a segment to inspect the file, or use **Matrix** to see how workers share jobs. **Timing** compares transfer and encoding times. **Events** shows interruptions and retries.
+
+The prototype runs offline and uses sample telemetry. File selection stays in the browser. It never uploads or encodes media or connects to workers. Reload the page to reset the demo.
+
 ## Add a worker
 
 On the encoding host, run the worker in a private terminal.
