@@ -70,11 +70,14 @@ pub(crate) async fn select(
         if worker.is_local() && mode == LocalMode::Off {
             return Err(DomainError::IncompatibleCohort("local disabled".into()));
         }
+        if !worker.is_local() && mode == LocalMode::Only {
+            return Err(DomainError::IncompatibleCohort("local only".into()));
+        }
         let caps = probe(worker.as_ref()).await?;
         let hash = fingerprint(worker.as_ref(), &caps, spec)?;
         if locked.is_some_and(|h| h != hash) {
             return Err(DomainError::IncompatibleCohort(
-                "resume fingerprint mismatch".into(),
+                "encoder build differs from the saved job".into(),
             ));
         }
         Ok((caps, hash))
@@ -95,6 +98,7 @@ pub(crate) async fn select(
                 ));
             },
             Ok(_) => excluded.push((id, "duplicate worker".into())),
+            Err(DomainError::IncompatibleCohort(reason)) => excluded.push((id, reason)),
             Err(e) => excluded.push((id, e.to_string())),
         }
     }
@@ -106,8 +110,8 @@ pub(crate) async fn select(
         .iter()
         .find(|(_, w)| w.executor.is_local())
         .map(|(h, _)| h.clone());
-    let use_local =
-        mode == LocalMode::On || (mode == LocalMode::Auto && !ready_remote && local.is_some());
+    let use_local = matches!(mode, LocalMode::On | LocalMode::Only)
+        || (mode == LocalMode::Auto && !ready_remote && local.is_some());
 
     let selected = if use_local {
         local
@@ -118,18 +122,21 @@ pub(crate) async fn select(
                 continue;
             }
             let version = &worker.caps.capabilities.encoder_versions[&spec.codec];
-            let score = scores.entry(hash).or_insert((0_u64, version));
-            score.0 += u64::from(worker.caps.capacity.total_slots);
+            // A larger, fully occupied group must not strand work when another
+            // compatible encoder build can start immediately.
+            let score = scores.entry(hash).or_insert((false, 0_u64, version));
+            score.0 |= worker.caps.capacity.free_slots > 0;
+            score.1 += u64::from(worker.caps.capacity.total_slots);
         }
         scores
             .into_iter()
-            .max_by_key(|(hash, (slots, version))| {
+            .max_by_key(|(hash, (available, slots, version))| {
                 // Encoder banners include both "core-164" and "v2.10.0" style versions.
                 let numbers: Vec<u64> = version
                     .split(|c: char| !c.is_ascii_digit())
                     .filter_map(|n| n.parse().ok())
                     .collect();
-                (*slots, numbers, *version, *hash)
+                (*available, *slots, numbers, *version, *hash)
             })
             .map(|(hash, _)| hash.clone())
     };
@@ -138,7 +145,7 @@ pub(crate) async fn select(
         let reason = if worker.executor.is_local() && !use_local {
             "remote workers ready"
         } else if selected.as_ref() != Some(&hash) {
-            "different encoder cohort"
+            "different encoder build"
         } else {
             active.push(worker);
             continue;
@@ -155,12 +162,15 @@ pub(crate) async fn select(
     });
     let hash = selected.ok_or_else(|| {
         DomainError::IncompatibleCohort(
-            if mode == LocalMode::On {
-                "local worker required"
+            if locked.is_some() {
+                format!("this job needs a matching {} build. Restore the original worker or use --fresh to discard saved chunks.", spec.codec)
+            } else if matches!(mode, LocalMode::On | LocalMode::Only) {
+                format!("local encoding requires {}. Check ffmpeg -encoders or choose another --codec.", spec.codec.ffmpeg_encoder_name())
+            } else if mode == LocalMode::Off {
+                format!("no remote worker for {}. Run ferris-swarm pair to add one or use --local auto to allow local encoding.", spec.codec)
             } else {
-                "no matching worker"
-            }
-            .into(),
+                format!("check ffmpeg -encoders for {} or run ferris-swarm pair to add a worker.", spec.codec.ffmpeg_encoder_name())
+            },
         )
     })?;
     Ok((hash, active))

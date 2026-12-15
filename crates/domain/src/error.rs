@@ -22,7 +22,7 @@ pub enum DomainError {
     },
 
     /// Zero workers matched a compatible encoder cohort.
-    #[error("no compatible worker cohort available: {0}")]
+    #[error("no compatible worker available: {0}")]
     IncompatibleCohort(String),
 
     /// Worker has no free compute slots; caller should back off and poll capabilities.

@@ -83,9 +83,13 @@ async fn run(cli: Cli) -> Result<()> {
     tracing::info!("ferris-swarm started");
     let result = match cli.command {
         Command::Encode(args) => commands::encode::run(&config, args, cancel).await,
-        Command::Workers(pool) => commands::workers::run(&config, pool, cancel).await,
+        Command::Workers { saved: true, .. } => commands::pair::saved(&config.client.peers_file),
+        Command::Workers { pool, .. } => commands::workers::run(&config, pool, cancel).await,
         Command::Worker(args) => commands::worker::run(config, args, cancel).await,
         Command::Pair(args) => commands::pair::run(&config.client.peers_file, args).await,
+        Command::Unpair { worker_id } => {
+            commands::pair::unpair(&config.client.peers_file, &worker_id)
+        },
         Command::Clean { remove } => {
             commands::clean::run(&config.client.work_dir, remove.as_deref())
         },
@@ -105,7 +109,25 @@ async fn main() -> ExitCode {
     let Err(error) = result else {
         return ExitCode::SUCCESS;
     };
-    eprintln!("{error}");
+    match &error {
+        DomainError::InvalidEncodeSpec(reason) | DomainError::InvalidInput(reason) => {
+            eprintln!("error: {reason}");
+        },
+        DomainError::EncodeFailed { stderr_tail, .. } if !stderr_tail.is_empty() => {
+            eprintln!("{error}");
+            for line in stderr_tail
+                .lines()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                eprintln!("  {line}");
+            }
+        },
+        _ => eprintln!("{error}"),
+    }
     if let DomainError::ResumeSpecMismatch { diffs } = &error {
         for diff in diffs {
             eprintln!("  {diff}");

@@ -135,6 +135,11 @@ impl RateControl {
             )));
         }
         let tenths = (crf * 10.0).round() as u16;
+        if (f32::from(tenths) / 10.0 - crf).abs() > f32::EPSILON {
+            return Err(DomainError::InvalidEncodeSpec(
+                "Use at most one decimal place for --crf.".into(),
+            ));
+        }
         Ok(Self::CrfTenths(tenths))
     }
 
@@ -280,6 +285,17 @@ impl EncodeSpec {
     /// Validates codec bounds, pixel format compatibility, color metadata tokens, and allowlisted
     /// per-codec options.
     pub fn validate(&self) -> Result<(), DomainError> {
+        if self.codec == Codec::SvtAv1
+            && !matches!(
+                self.pixel_format,
+                PixelFormat::Yuv420p | PixelFormat::Yuv420p10le
+            )
+        {
+            return Err(DomainError::InvalidEncodeSpec(format!(
+                "svt-av1 cannot encode {}. Use --pixel-format yuv420p10le or yuv420p, or choose another codec.",
+                self.pixel_format
+            )));
+        }
         let (crf_min, crf_max) = self.codec.crf_tenths_range();
         match self.rate_control {
             RateControl::CrfTenths(v) if v < crf_min || v > crf_max => {
@@ -289,6 +305,14 @@ impl EncodeSpec {
                     self.codec,
                     f64::from(crf_min) / 10.0,
                     f64::from(crf_max) / 10.0,
+                )));
+            },
+            RateControl::CrfTenths(v)
+                if matches!(self.codec, Codec::SvtAv1 | Codec::AomAv1) && v % 10 != 0 =>
+            {
+                return Err(DomainError::InvalidEncodeSpec(format!(
+                    "--crf for {} requires a whole number from 0 to 63",
+                    self.codec,
                 )));
             },
             RateControl::CrfTenths(_) => {},
@@ -333,6 +357,31 @@ impl EncodeSpec {
         Ok(())
     }
 
+    /// Check source-dependent encoder limits after applying display rotation.
+    pub fn validate_dimensions(&self, width: u32, height: u32) -> Result<(), DomainError> {
+        if self.codec == Codec::X265 && (width < 16 || height < 16) {
+            return Err(DomainError::InvalidEncodeSpec(format!(
+                "x265 needs at least 16×16 pixels. For {width}×{height} try --codec x264."
+            )));
+        }
+        if matches!(self.codec, Codec::X264 | Codec::X265) {
+            let constraint = match self.pixel_format {
+                PixelFormat::Yuv420p | PixelFormat::Yuv420p10le
+                    if !width.is_multiple_of(2) || !height.is_multiple_of(2) =>
+                {
+                    "even width and height"
+                },
+                PixelFormat::Yuv422p10le if !width.is_multiple_of(2) => "even width",
+                _ => return Ok(()),
+            };
+            return Err(DomainError::InvalidEncodeSpec(format!(
+                "{} with {} requires {constraint}. For {width}×{height} try --pixel-format yuv444p10le.",
+                self.codec, self.pixel_format,
+            )));
+        }
+        Ok(())
+    }
+
     /// Computes a deterministic SHA-256 hex digest over normalized JSON of this spec.
     pub fn canonical_hash(&self) -> String {
         let json = serde_json::to_vec(self).expect("EncodeSpec serialization is infallible");
@@ -357,7 +406,10 @@ impl EncodeSpec {
                 requested_value: other.rate_control.format_crf(),
             });
         }
-        if self.preset != other.preset {
+        if self.preset != other.preset
+            && self.preset.unwrap_or_else(|| self.codec.default_preset())
+                != other.preset.unwrap_or_else(|| other.codec.default_preset())
+        {
             diffs.push(SpecDiff {
                 field: "preset".to_string(),
                 manifest_value: self
@@ -638,6 +690,43 @@ mod tests {
     }
 
     #[test]
+    fn source_dimensions_respect_encoder_and_chroma_constraints() {
+        let mut spec = sample_spec();
+        for codec in Codec::ALL {
+            spec.codec = codec;
+            spec.pixel_format = PixelFormat::Yuv420p;
+            let av1 = matches!(codec, Codec::SvtAv1 | Codec::AomAv1);
+            assert_eq!(spec.validate_dimensions(321, 180).is_ok(), av1);
+            assert_eq!(spec.validate_dimensions(320, 181).is_ok(), av1);
+            assert!(spec.validate_dimensions(320, 180).is_ok());
+            if !av1 {
+                spec.pixel_format = PixelFormat::Yuv422p10le;
+                assert!(spec.validate_dimensions(320, 181).is_ok());
+                assert!(spec.validate_dimensions(321, 180).is_err());
+                spec.pixel_format = PixelFormat::Yuv444p10le;
+                assert!(spec.validate_dimensions(321, 181).is_ok());
+                assert_eq!(
+                    spec.validate_dimensions(12, 8).is_ok(),
+                    codec == Codec::X264
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn svt_requires_420_but_other_encoders_can_keep_422_and_444() {
+        let mut spec = sample_spec();
+        spec.codec_options.clear();
+        for fmt in [PixelFormat::Yuv422p10le, PixelFormat::Yuv444p10le] {
+            spec.pixel_format = fmt;
+            for codec in Codec::ALL {
+                spec.codec = codec;
+                assert_eq!(spec.validate().is_err(), codec == Codec::SvtAv1);
+            }
+        }
+    }
+
+    #[test]
     fn rejects_unknown_or_injected_codec_options() {
         let mut spec = sample_spec();
         spec.codec_options
@@ -659,6 +748,8 @@ mod tests {
 
     #[test]
     fn rejects_non_finite_and_out_of_range_crf() {
+        assert!(RateControl::from_crf_f32(28.01).is_err());
+        assert!(RateControl::from_crf_f32(28.1).is_ok());
         assert!(RateControl::from_crf_f32(f32::NAN).is_err());
         assert!(RateControl::from_crf_f32(f32::INFINITY).is_err());
         assert!(RateControl::from_crf_f32(-1.0).is_err());
@@ -680,5 +771,27 @@ mod tests {
         let diffs = a.diff(&b);
         assert_eq!(diffs.len(), 1);
         assert_eq!(diffs[0].to_string(), "crf: 28 -> 24");
+    }
+
+    #[test]
+    fn explicit_default_preset_and_implicit_default_can_resume_each_other() {
+        let a = sample_spec();
+        let mut b = a.clone();
+        b.preset = None;
+        assert_eq!(a.diff(&b), Vec::new());
+    }
+
+    #[test]
+    fn av1_crf_is_integral_in_the_ffmpeg_interface() {
+        let mut spec = sample_spec();
+        spec.codec_options.clear();
+        spec.rate_control = RateControl::CrfTenths(285);
+        for codec in Codec::ALL {
+            spec.codec = codec;
+            assert_eq!(
+                spec.validate().is_err(),
+                matches!(codec, Codec::SvtAv1 | Codec::AomAv1)
+            );
+        }
     }
 }

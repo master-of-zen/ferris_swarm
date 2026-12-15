@@ -98,6 +98,58 @@ pub async fn run(path: &Path, args: Pair) -> Result<()> {
     if caps.worker_id != record.worker_id || caps.proto_version != PROTOCOL_VERSION {
         return Err(invalid("worker identity or protocol mismatch"));
     }
+    update(path, |data| {
+        data.peers
+            .retain(|p| p.worker_id != record.worker_id && p.endpoint != record.endpoint);
+        data.peers.push(record);
+        Ok(())
+    })?;
+    println!(
+        "Paired {}. Check availability with ferris-swarm workers.",
+        caps.worker_id
+    );
+    Ok(())
+}
+
+pub fn saved(path: &Path) -> Result<()> {
+    let records = read(path)?.peers;
+    if records.is_empty() {
+        println!("No saved workers. Run ferris-swarm pair to add one.");
+    }
+    for record in records {
+        let kind = if record.source == PeerSource::Paired {
+            "paired"
+        } else {
+            "static"
+        };
+        println!("{}  {kind}  {}", record.worker_id, record.endpoint);
+    }
+    Ok(())
+}
+
+pub fn unpair(path: &Path, worker_id: &str) -> Result<()> {
+    update(path, |data| {
+        let index = data
+            .peers
+            .iter()
+            .position(|p| p.worker_id == worker_id)
+            .ok_or_else(|| {
+                invalid("unknown worker ID. Run ferris-swarm workers --saved to list IDs.")
+            })?;
+        if data.peers[index].source != PeerSource::Paired {
+            return Err(invalid(format!(
+                "this is a static worker. Edit {} to remove it.",
+                path.display()
+            )));
+        }
+        data.peers.remove(index);
+        Ok(())
+    })?;
+    println!("Forgot {worker_id} on this client. The worker's credentials are unchanged.");
+    Ok(())
+}
+
+fn update(path: &Path, edit: impl FnOnce(&mut Peers) -> Result<()>) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -111,9 +163,7 @@ pub async fn run(path: &Path, args: Pair) -> Result<()> {
     lock.try_lock()
         .map_err(|_| DomainError::Io("peers file is busy".into()))?;
     let mut data = read(path)?;
-    data.peers
-        .retain(|p| p.worker_id != record.worker_id && p.endpoint != record.endpoint);
-    data.peers.push(record);
+    edit(&mut data)?;
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(
         toml::to_string_pretty(&data)
@@ -122,6 +172,5 @@ pub async fn run(path: &Path, args: Pair) -> Result<()> {
     )?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
-    println!("Paired {} at {}", caps.worker_id, path.display());
     Ok(())
 }

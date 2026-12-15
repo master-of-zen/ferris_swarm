@@ -1,0 +1,38 @@
+# Ferris Swarm user walkthrough
+
+The most expensive failures appeared after encoding had finished. A read-only folder cost all seven chunks of one test run. Another job encoded 96 frames before FFmpeg rejected its MP4 subtitles. The first step for a new source is now a preview.
+
+```sh
+ferris-swarm encode input.mp4 output.mkv --local only --dry-run
+```
+
+Check the selected worker, frame size, cadence, pixel format and codec. Remove `--dry-run` to proceed. The preview reads the input and checks the destination directory. It cannot prove that the entire source will decode or that every stream will mux successfully.
+
+## What a user encounters
+
+| Task | What went wrong | What changed |
+| --- | --- | --- |
+| Try the software | The demo invoked retired programs. | [The local demo](../demo_zero_config.sh) builds the current CLI, creates a temporary clip and verifies video and audio. |
+| Keep a video on this machine | `--local on` also used paired workers. | `--local only` skips peer configuration and discovery. The default remains `auto`. |
+| Choose an output | A Matroska file could be named `.mp4`. An existing file could be replaced silently. | The CLI requires `.mkv`. Replacing an unrelated result requires `--overwrite`. Publication checks for files that appeared or changed during encoding. |
+| Encode a phone clip | Rotation broke verification, the video could start too early, and timed text could block the final merge. | The preview uses display dimensions. The encoder preserves relative start times and converts MP4 timed text to SubRip. Styling may change. |
+| Encode a recording | A transport stream lost 34 of the last 48 frames during seeking. A variable-rate clip lost timestamp detail. | The encoder trims once, preserves varying frame times and uses the original cut boundaries during the merge. |
+| Work with multiple streams | Cover art could be treated as video. Extra video tracks were omitted without warning. | The plan warns when more than one video track exists. Only the first is encoded. Cover images are attached separately. |
+| Resume or clean up | The listing conflated a completed scan with a finished encode. A preview could accept an incompatible saved job. | `clean` reports recorded chunks, cache size and output state. A real resume checks hashes and reports reuse and repairs. `--fresh` discards progress independently of `--overwrite`. |
+| Stop an encode | A blocked scene decoder could ignore Ctrl+C. Large diagnostics could fill a pipe and freeze progress. | The process can be interrupted before the first frame. Diagnostic output is drained while frames are read. |
+| Manage workers | Removing a stale pairing required editing a credentials file. | `workers --saved` lists saved entries offline. `unpair WORKER_ID` forgets a pairing on this client. Static entries stay under manual control. |
+| Use the browser | The simulated upload looked like a real submission. | [The offline page](designs/web-ui.html) separates **Add to demo** from **Copy command**. Run copied commands in Bash or zsh from the video directory. |
+
+## Checks to repeat
+
+- Run `./demo_zero_config.sh x264` or substitute another installed codec. The demo checks 72 decoded frames and byte-identical PCM audio.
+- Run `cargo test --workspace --locked`. The [CLI tests](../crates/cli/tests/e2e_cli.rs) include changes to the source and destination during encoding, resume mismatches, cancellation, rotated video, covers, subtitles and timestamp comparisons.
+- Run `python3 scripts/check_media.py` after the [release build](../README.md#encode-your-own-file) to repeat the [local and remote media comparison](../README.md#check-media-on-one-machine). It generates its own clips and starts a temporary worker on loopback.
+- Run `./test_mdns.sh` on a Linux host with [namespace support](../MDNS_IMPLEMENTATION.md#test-without-a-second-computer). It exercises two isolated network stacks, pairing, a remote encode, a port change and unpairing.
+- Run the [recovery scenarios](../README.md#test-recovery-on-one-machine) to interrupt real transfers and processes. Run `node scripts/check_web_ui.cjs` with Playwright and Chromium for the offline interface.
+
+## Limits of the walkthrough
+
+The local and remote comparison used 13 generated sources. Across 26 outputs it accounted for 6,048 frames, with a maximum difference of 1 ms in relative frame timestamps rounded to milliseconds. All 28 audio track payloads matched after normalizing AAC transport headers. These checks cover timing and stream handling. Lossy video quality still depends on the material, codec and settings.
+
+File-change checks use size and modification time. Keep the source stable and keep originals. A legacy x264 job can require its previous worker if its saved fingerprint predates encoder revision detection. LAN checks used isolated virtual hosts. A physical network, public proxy and running Docker image remain separate deployment checks.

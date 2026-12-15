@@ -1,5 +1,7 @@
 # Optional configuration. Unspecified paths use the user's config and cache directories.
 [client]
+# "only" keeps video on this computer and skips network discovery.
+# "auto" prefers ready peers, "on" includes this computer, "off" requires peers.
 local_mode = "auto"
 max_chunk_retries = 3
 mdns = true
@@ -18,9 +20,14 @@ max_attempt_secs = 3600
 # advertise_addr = "192.168.1.5:8443"
 
 [media]
+# Choose svt-av1, aom-av1, x264 or x265. Lower CRF preserves more detail.
+# AV1 takes whole numbers from 0 to 63. x264/x265 accept tenths from 0 to 51.
 codec = "svt-av1"
 crf = 28.0
+# Higher presets are faster for SVT (0–13) and AOM (0–8).
+# Lower presets are faster for x264 and x265 (0–9).
 # preset = 6
+# Omit to keep a supported source format. SVT requires yuv420p or yuv420p10le.
 # pixel_format = "yuv420p10le"
 sub_gop_max_byte_ratio = 1.5
 sub_gop_max_frame_ratio = 2.0

@@ -2,7 +2,46 @@
 
 use std::path::Path;
 
-use ferris_swarm_domain::{ChunkPlan, Codec, DomainError, EncodeSpec, FpsMode};
+use ferris_swarm_domain::{
+    ChunkPlan, Codec, DomainError, EncodeSpec, FpsMode, MAX_STDERR_TAIL_BYTES,
+};
+use tokio::io::AsyncReadExt;
+use tokio::process::Child;
+use tokio::task::JoinHandle;
+
+/// Drain alongside a streaming stdout reader. A full diagnostic pipe would
+/// otherwise block the child and both readers, even on a recoverable error.
+pub fn capture_stderr(child: &mut Child) -> Result<JoinHandle<String>, DomainError> {
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| DomainError::Io("media tool stderr unavailable".into()))?;
+    Ok(tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 8192];
+        while let Ok(n) = stderr.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.len() > MAX_STDERR_TAIL_BYTES * 2 {
+                buf.drain(..buf.len() - MAX_STDERR_TAIL_BYTES);
+            }
+        }
+        let start = buf.len().saturating_sub(MAX_STDERR_TAIL_BYTES);
+        String::from_utf8_lossy(&buf[start..]).into_owned()
+    }))
+}
+
+/// Keep command-line errors short, including the most recent diagnostic.
+pub(crate) fn diagnostic(tail: &str) -> String {
+    let text = tail.trim();
+    let skip = text.lines().count().saturating_sub(6);
+    ferris_swarm_domain::chunk::truncate_tail_utf8(
+        &text.lines().skip(skip).collect::<Vec<_>>().join("\n"),
+        2000,
+    )
+}
 
 /// Minimum output byte ceiling (`-fs`) to protect short high-complexity chunks.
 const MIN_OUTPUT_CAP_BYTES: u64 = 32 * 1024 * 1024;
@@ -64,6 +103,12 @@ pub fn build_encode_argv(
     if is_local_slice {
         if plan.source_idr_pts_us > 0 {
             let seek_us = (plan.source_idr_pts_us - 50_000).max(0);
+            // With copyts and an absolute seek, FFmpeg's accurate seek also
+            // trims by the container start time (notably MPEG-TS). Only the
+            // timestamp filter below should discard decoded frames.
+            argv.push("-noaccurate_seek".to_string());
+            argv.push("-seek_timestamp".to_string());
+            argv.push("1".to_string());
             argv.push("-ss".to_string());
             argv.push(format_us_as_seconds(seek_us));
         }
@@ -120,7 +165,21 @@ pub fn build_encode_argv(
     argv.push("-frames:v".to_string());
     argv.push(plan.expected_frames.to_string());
 
-    // Strip all non-video streams on chunk encodes.
+    // Use the same stream as the probe and scene detector, even if a cover
+    // image or a higher-resolution alternate video is present.
+    argv.extend(
+        [
+            "-map",
+            "0:V:0",
+            "-map_metadata",
+            "-1",
+            "-map_metadata:s",
+            "-1",
+            "-map_chapters",
+            "-1",
+        ]
+        .map(str::to_owned),
+    );
     argv.push("-an".to_string());
     argv.push("-sn".to_string());
     argv.push("-dn".to_string());
@@ -136,6 +195,9 @@ pub fn build_encode_argv(
         FpsMode::VfrPassthrough => {
             argv.push("-fps_mode".to_string());
             argv.push("passthrough".to_string());
+            // The default encoder time base rounds to whole nominal frames
+            // even in passthrough mode. Use Matroska's millisecond precision.
+            argv.extend(["-enc_time_base:v", "1:1000"].map(str::to_owned));
         },
     }
 
@@ -393,6 +455,8 @@ mod tests {
         .expect("valid local argv");
 
         assert!(argv.windows(2).any(|w| w == ["-ss", "4.950000"]));
+        assert!(argv.iter().any(|arg| arg == "-noaccurate_seek"));
+        assert!(argv.windows(2).any(|w| w == ["-seek_timestamp", "1"]));
         assert!(
             argv.windows(2)
                 .any(|w| w == ["-svtav1-params", "lp=4:enable-overlays=0"])
@@ -400,5 +464,6 @@ mod tests {
         assert!(argv.iter().any(|arg| arg.contains("trim=start=4.998500")));
         assert!(argv.iter().any(|arg| arg == "-copyts"));
         assert!(argv.windows(2).any(|w| w == ["-fps_mode", "passthrough"]));
+        assert!(argv.windows(2).any(|w| w == ["-enc_time_base:v", "1:1000"]));
     }
 }

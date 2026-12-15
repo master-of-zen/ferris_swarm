@@ -1,90 +1,49 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# A first encode in an isolated temporary home. No peers or personal media needed.
+set -euo pipefail
 
-# Ferris Swarm Zero-Configuration Demo
-# This script demonstrates the new default auto-registration and heartbeat behavior
+cd "$(dirname "$0")"
+codec=${1:-svt-av1}
+case "$codec" in
+    svt-av1|aom-av1) expected=av1 ;;
+    x265) expected=hevc ;;
+    x264) expected=h264 ;;
+    *) echo "Usage: $0 [svt-av1|aom-av1|x265|x264]" >&2; exit 2 ;;
+esac
+for tool in cargo ffmpeg ffprobe; do
+    if ! command -v "$tool" >/dev/null; then
+        echo "Install $tool and add it to PATH to run this demo." >&2
+        exit 1
+    fi
+done
 
-echo "=== Ferris Swarm Zero-Configuration Demo ==="
-echo
+cargo build --release --locked --bin ferris-swarm
+bin="$(cd "${CARGO_TARGET_DIR:-target}/release" && pwd)/ferris-swarm"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/ferris-demo.XXXXXXXX")"
+scratch="$(cd "$scratch" && pwd)"
+trap 'rm -rf -- "$scratch"' EXIT
+cd "$scratch"
+export HOME="$PWD" XDG_CONFIG_HOME="$PWD/config" XDG_CACHE_HOME="$PWD/cache" TMPDIR="$PWD"
+unset FERRIS_SWARM_TOKEN
 
-echo "🎯 NEW DEFAULT BEHAVIOR:"
-echo "✓ Auto-registration: ENABLED by default (use --no-auto-register to disable)"
-echo "✓ Heartbeat service: ENABLED by default (use --no-heartbeat to disable)"
-echo "✓ mDNS discovery: Automatic constellation discovery on local network"
-echo "✓ Fallback: Falls back to localhost:3030 if no constellation found"
-echo
+echo "Creating a three-second test clip with audio in a temporary folder."
+ffmpeg -nostdin -v error -f lavfi -i testsrc2=size=320x180:rate=24:duration=3 \
+    -f lavfi -i sine=frequency=440:duration=3 -c:v ffv1 -c:a pcm_s16le input.mkv
+echo "Encoding on this machine with $codec."
+"$bin" encode input.mkv output.mkv --codec "$codec" --local only --progress plain
 
-# Build first
-echo "📦 Building Ferris Swarm..."
-cargo build --release --quiet || {
-    echo "❌ Build failed"
+video="$(ffprobe -v error -select_streams V:0 -count_frames \
+    -show_entries stream=codec_name,nb_read_frames -of csv=p=0 output.mkv)"
+if [[ "$video" != "$expected,72" ]]; then
+    echo "Verification failed. Expected $expected and 72 frames, got $video." >&2
     exit 1
-}
-echo "✅ Build completed"
-echo
-
-echo "🔍 Help output shows new default behavior:"
-echo "----------------------------------------"
-./target/release/ferris_swarm_node --help | head -4
-echo
-
-echo "🚀 NEW USAGE EXAMPLES:"
-echo
-
-echo "1️⃣  ZERO-CONFIG STARTUP (NEW DEFAULT):"
-echo "   ./ferris_swarm_node"
-echo "   → Automatically discovers constellation"
-echo "   → Registers with auto-detected capabilities"
-echo "   → Starts heartbeat service"
-echo
-
-echo "2️⃣  MINIMAL EXPLICIT CONFIG:"
-echo "   ./ferris_swarm_node --constellation-url http://10.0.1.100:3030"
-echo "   → Uses specific constellation URL"
-echo "   → Still auto-registers and sends heartbeats"
-echo
-
-echo "3️⃣  STANDALONE MODE (DISABLE AUTO-FEATURES):"
-echo "   ./ferris_swarm_node --no-auto-register --no-heartbeat"
-echo "   → Pure encoding node without constellation integration"
-echo
-
-echo "4️⃣  CUSTOM CONFIGURATION:"
-echo "   ./ferris_swarm_node --node-name my-render-farm-01 --cpu-cores 32 --memory-gb 64"
-echo "   → Custom node identity with auto-registration"
-echo
-
-echo "📊 COMPARISON - BEFORE vs AFTER:"
-echo
-echo "BEFORE (manual setup required):"
-echo "  ./ferris_swarm_node --auto-register --heartbeat --constellation-url http://constellation:3030"
-echo
-echo "AFTER (zero-config):"
-echo "  ./ferris_swarm_node"
-echo
-
-echo "🌟 BENEFITS:"
-echo "   • True plug-and-play operation"
-echo "   • No configuration files required"
-echo "   • Automatic service discovery"
-echo "   • Enterprise-ready defaults"
-echo "   • Backward compatible"
-echo
-
-echo "🧪 Testing zero-config startup..."
-echo "Starting node for 5 seconds to demonstrate default behavior..."
-echo
-
-timeout 5s ./target/release/ferris_swarm_node --address 127.0.0.1:50099 2>&1 | \
-    grep -E "(INFO|WARN|ERROR)" | \
-    head -8 || echo
-
-echo
-echo "✅ Demo complete!"
-echo
-echo "💡 TIP: Start a constellation service first, then nodes will discover it automatically:"
-echo "   Terminal 1: ./ferris_swarm_constellation start"
-echo "   Terminal 2: ./ferris_swarm_node"
-echo "   Terminal 3: ./ferris_swarm_node --address :50052"
-echo "   Terminal 4: ./ferris_swarm_node --address :50053"
-echo
-echo "🎉 Welcome to zero-configuration distributed video encoding!"
+fi
+for name in input output; do
+    ffmpeg -nostdin -v error -i "$name.mkv" -map 0:a:0 -c copy -f data "$name.pcm"
+done
+test -s input.pcm && cmp input.pcm output.pcm || { echo "Audio verification failed." >&2; exit 1; }
+echo "Verified 72 $expected frames and identical audio."
+echo "Saved job in the temporary cache"
+"$bin" clean
+echo "The demo files will be removed. To encode a file of your own, run"
+printf '  %q encode input.mp4 output.mkv --codec %q --local only\n' "$bin" "$codec"

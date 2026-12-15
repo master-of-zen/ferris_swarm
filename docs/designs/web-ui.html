@@ -152,6 +152,20 @@
   .fs-stage .fs-item {display:flex; align-items:center; gap:10px; padding:6px 0; border-bottom:1px solid var(--line)}
   .fs-stage .fs-item .fs-cut {margin-right:auto}
   .fs-stage .fs-item:last-child {border:0}
+  .fs-stage .fs-form-error {font:500 12px/1.45 var(--sans);color:var(--hot);overflow-wrap:anywhere}
+  .fs-stage .fs-form-error:empty {display:none}
+  .fs-stage input:user-invalid {border-color:var(--hot)}
+  .fs-stage :focus-visible {outline:2px solid var(--blue);outline-offset:2px}
+  .fs-stage :is(.fs-machine-row,.fs-select,.fs-grid button,.fs-nav button):focus-visible {outline-offset:-2px}
+  .fs-stage .fs-terminal {grid-column:1/-1;gap:10px}
+  .fs-stage .fs-terminal textarea {width:100%; resize:vertical; border:1px solid var(--line); background:var(--subtle); color:var(--ink); font:12px/1.65 var(--mono); padding:10px 12px; border-radius:6px; overflow-wrap:anywhere}
+  .fs-stage .fs-terminal label {display:flex;align-items:center;gap:6px;color:var(--second);font:500 12px var(--sans);cursor:pointer}
+  .fs-stage .fs-terminal input {accent-color:var(--hot);width:16px;height:16px}
+  .fs-stage .fs-copy-status {font:500 12px/1.4 var(--sans);color:var(--good)}
+  .fs-stage .fs-copy-status:empty {display:none}
+  @media (pointer:coarse) {
+    .fs-stage .fs-terminal label {min-height:44px}
+  }
   .fs-stage .fs-empty {display:flex; flex-direction:column; align-items:center; justify-content:center; flex:1; padding:24px 12px; gap:14px; text-align:center; color:var(--second)}
   .fs-stage .fs-sr {position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   .fs-stage .fs-flash {background:var(--active-tint); border-radius:5px; padding:6px 10px; display:flex; gap:10px; align-items:center; justify-content:space-between; font:500 12px/1.4 var(--sans)}
@@ -249,6 +263,7 @@
     .fs-stage .fs-mobile-choice {display:none}
   }
   @container ferris (width < 380px) {
+    .fs-stage .fs-form {grid-template-columns:minmax(78px,.75fr) minmax(140px,1.25fr)}
     .fs-stage .fs-app {--gap:9px}
     .fs-stage .fs-env {gap:1px}
     .fs-stage .fs-demo {padding-inline:6px}
@@ -519,7 +534,7 @@
         ferris-swarm
       </div>
       <nav class="fs-nav" aria-label="Workspace"></nav>
-      <div class="fs-env"><button class="fs-demo" type="button" data-act="play-demo" aria-pressed="false">Demo</button><button class="fs-square" type="button" data-act="theme" aria-label="Change appearance"></button></div>
+      <div class="fs-env"><button class="fs-demo" type="button" data-act="play-demo" aria-pressed="false">Play demo</button><button class="fs-square" type="button" data-act="theme" aria-label="Change appearance"></button></div>
     </header>
     <main class="fs-main">
       <div class="fs-tools"></div>
@@ -717,6 +732,7 @@
     selected = null;
   let node = 'orion',
     notice = '',
+    fileFeedback = '',
     nextId = 49,
     files = [],
     form,
@@ -728,7 +744,7 @@
     events = sampleEvents.slice(),
     eventPage = 0;
   let inspectedSegment = null,
-    lastView = 'queue',
+    formOrigin = null,
     issueOnly = false;
   const addEvent = (kind, j, msg, host = '') => {
     events.unshift([seconds, kind, j?.id || 0, host, msg]);
@@ -823,8 +839,8 @@
     return next;
   }
   function demoLabel() {
-    const label = playing ? 'Pause simulation' : 'Play sample encodes at 30× speed';
-    demoButton.innerHTML = svg(playing ? 'pause' : 'play', 12) + (playing ? '30×' : 'Demo');
+    const label = playing ? 'Pause demo at 30× speed' : 'Play demo at 30× speed';
+    demoButton.innerHTML = svg(playing ? 'pause' : 'play', 12) + (playing ? 'Demo 30×' : 'Play demo');
     demoButton.setAttribute('aria-label', label);
     demoButton.setAttribute('aria-pressed', String(playing));
     demoButton.title = label;
@@ -842,11 +858,7 @@
       setPlaying(false);
       return;
     }
-    if (
-      removal != null ||
-      (stage.contains(document.activeElement) && document.activeElement.tagName === 'SELECT')
-    )
-      return;
+    if (removal != null || choosingOption()) return;
     const stats = allocate();
     const active = by('run');
     const finished = [];
@@ -889,18 +901,22 @@
     if (!by('run').length) {
       setPlaying(false);
     }
-    const focused = document.activeElement;
-    const focusAct = stage.contains(focused) && focused?.dataset.act;
-    const focusId = focused?.dataset.id;
-    const focusSeq = focused?.dataset.seq;
-    const target = focusAct
-      ? '[data-act="' +
-        focusAct +
-        '"]' +
-        (focusId ? '[data-id="' + focusId + '"]' : '') +
-        (focusSeq ? '[data-seq="' + focusSeq + '"]' : '')
-      : null;
-    render(target);
+    render();
+  }
+  function choosingOption() {
+    const el = document.activeElement;
+    return stage.contains(el) && el.tagName === 'SELECT' &&
+      (!CSS.supports('selector(select:open)') || el.matches(':open'));
+  }
+  // The demo refreshes its tables as time advances. Preserve the keyboard
+  // user's place across both timer updates and responsive layout changes.
+  function focusedControl() {
+    const el = document.activeElement;
+    if (!stage.contains(el)) return null;
+    if (el.name) return '[name="' + CSS.escape(el.name) + '"]';
+    if (!el.dataset.act) return null;
+    return ['act', 'id', 'seq'].filter((k) => el.dataset[k])
+      .map((k) => '[data-' + k + '="' + CSS.escape(el.dataset[k]) + '"]').join('');
   }
   function applyTheme() {
     demoLabel();
@@ -926,17 +942,17 @@
       )
       .join('');
     if (view === 'upload') {
-      toolbar.innerHTML = `<div class="fs-row">${square('back', 'Back', 'back')}<h1 class="fs-title">Upload videos</h1></div><span class="fs-muted fs-small">Simulation · files stay on this device</span>`;
+      toolbar.innerHTML = `<div class="fs-row">${square('back', 'Back', 'back')}<h1 class="fs-title">Add videos</h1></div><span class="fs-muted fs-small">Offline demo · files stay on this device</span>`;
       return;
     }
     let left = '',
       right = '';
     if (view === 'workers') {
       left = `<div class="fs-summary"><span class="fs-green">${dot()}<b>${stats.busy}/${sum(hosts.map((m) => m.slots))}</b> slots busy</span><span><b>${by('run').length}</b> ${by('run').length === 1 ? 'job' : 'jobs'}</span><span><b>${stats.rate.toFixed(1)}</b> fps</span></div>`;
-      right = `<span class="fs-muted fs-small fs-time">Simulated · ${humanTime(seconds)}</span>${button('upload', 'Upload', 'upload', '', 'fs-cta')}`;
+      right = `<span class="fs-muted fs-small fs-time">Simulated · ${humanTime(seconds)}</span>${button('upload', 'Add videos', 'add', '', 'fs-cta')}`;
     } else if (view === 'queue' || view === 'finished') {
       left = `<div class="fs-subnav"><button type="button" data-act="nav" data-id="queue" aria-pressed="${view === 'queue'}">In queue ${order().length}</button><button type="button" data-act="nav" data-id="finished" aria-pressed="${view === 'finished'}">Finished ${by('done').length}</button></div>`;
-      right = `<div class="fs-step">Max jobs<div class="fs-stepin" role="group" aria-label="Maximum simultaneous encodes"><button type="button" data-act="less" class="fs-square" aria-label="Decrease concurrent jobs" ${limit <= 1 ? 'disabled' : ''}>${svg('sub', 14)}</button><output aria-label="Parallel job limit">${limit}</output><button type="button" data-act="more" class="fs-square" aria-label="Increase concurrent jobs" ${limit >= 8 ? 'disabled' : ''}>${svg('add', 14)}</button></div></div>${button('upload', 'Upload', 'upload', '', 'fs-cta')}`;
+      right = `<div class="fs-step">Max jobs<div class="fs-stepin" role="group" aria-label="Maximum simultaneous encodes"><button type="button" data-act="less" class="fs-square" aria-label="Decrease concurrent jobs" ${limit <= 1 ? 'disabled' : ''}>${svg('sub', 14)}</button><output aria-label="Parallel job limit">${limit}</output><button type="button" data-act="more" class="fs-square" aria-label="Increase concurrent jobs" ${limit >= 8 ? 'disabled' : ''}>${svg('add', 14)}</button></div></div>${button('upload', 'Add videos', 'add', '', 'fs-cta')}`;
     } else if (view === 'matrix') {
       left = `<h1 class="fs-title">Files × machines</h1>`;
       right = `<div class="fs-subnav">${[
@@ -969,6 +985,7 @@
   function jobAction(j) {
     if (j.s === 'run') return square('pause', 'Pause ' + j.name, 'pause', j.id);
     if (j.s === 'held') return square('resume', 'Resume ' + j.name, 'play', j.id);
+    if (j.s === 'wait' && j.n) return square('pause', 'Keep ' + j.name + ' paused', 'pause', j.id);
     if (j.s === 'send') return square('cancel', 'Cancel upload of ' + j.name, 'close', j.id);
     if (j.s === 'done') return square('open', 'View ' + j.name, 'right', j.id);
     return waiting(j) === 1 && by('wait').length > 1
@@ -1283,10 +1300,10 @@
     let content = '',
       actions = '';
     if (j.s === 'send') {
-      content = `<div class="fs-section"><span class="fs-label">Upload</span>${meter(j)}<p class="fs-hint">When the upload finishes, the video joins the queue.</p></div>`;
+      content = `<div class="fs-section"><span class="fs-label">Upload</span>${meter(j)}<p class="fs-hint">This simulated transfer uses only the filename and file size.</p></div>`;
       actions = button('cancel', 'Cancel upload', 'close', j.id);
     } else if (j.s === 'wait' && !j.n) {
-      content = `<div class="fs-msg">${waiting(j) === 1 ? 'This video starts next.' : `Position ${waiting(j)} in the waiting queue.`} ${limit} simultaneous jobs allowed.</div><div class="fs-section">${data('Source', j.res ? j.res + ' · ' + j.duration : 'Browser upload')}${data('Output', 'Matroska (.mkv)')}${data('Workers', 'Automatic')}${data('Pixel format', 'Match source')}</div>`;
+      content = `<div class="fs-msg">${waiting(j) === 1 ? 'This video starts next.' : `Position ${waiting(j)} in the waiting queue.`} ${limit} simultaneous jobs allowed.</div><div class="fs-section">${data('Source', j.res ? j.res + ' · ' + j.duration : 'Local file · demo')}${data('Output', 'Matroska (.mkv)')}${data('Workers', 'Automatic')}${data('Pixel format', 'Match source')}</div>`;
     } else {
       const waitingCount = Math.max(0, j.total - j.n - tally);
       let map = '';
@@ -1325,7 +1342,7 @@
       } else {
         info = `<div class="fs-msg">${j.s === 'held' ? (j.interrupted ? 'The host restarted. ' : 'Paused. ') : 'Waiting for an opening. '}${j.n} verified segments saved. ${j.s === 'held' ? 'Resume rechecks them and uses the saved settings.' : ''}</div>`;
         if (j.s === 'held')
-          actions = button(
+          actions = button('remove', 'Remove', 'remove', j.id) + button(
             'resume',
             by('run').length >= limit ? 'Resume next' : 'Resume',
             'play',
@@ -1337,14 +1354,14 @@
     }
     if (j.s === 'wait')
       actions =
-        button('remove', 'Remove', 'remove', j.id) +
+        (j.n ? button('pause', 'Keep paused', 'pause', j.id) : button('remove', 'Remove', 'remove', j.id)) +
         (waiting(j) > 1
           ? button('first', 'Run next', 'up', j.id, 'fs-cta')
           : by('wait').length > 1
             ? button('last', 'Move to end', 'down', j.id)
             : '');
     if (removal === j.id)
-      actions = `<div class="fs-msg"><span>Remove from the queue? Saved segments stay on the host.</span><div class="fs-row">${button('keep', 'Keep', null, j.id)}${button('confirm', 'Remove', null, j.id, 'fs-cta')}</div></div>`;
+      actions = `<div class="fs-msg"><span>Remove this video from the demo queue?${j.n ? ' This will discard ' + j.n + ' verified ' + segmentWord(j.n) + ' in this demo.' : ''}</span><div class="fs-row">${button('keep', 'Keep', null, j.id)}${button('confirm', 'Remove', null, j.id, 'fs-cta')}</div></div>`;
     let chosenSegment = '';
     if (inspectedSegment?.job === j.id) {
       const x = inspectedSegment;
@@ -1362,6 +1379,59 @@
         ? `<div class="fs-row fs-job-links">${button('job-matrix', 'Matrix', null, j.id)}${j.n ? button('time-pair', 'Timing', null, j.id) : ''}</div>`
         : '';
     return `<section class="fs-sheet fs-detail">${chooser}${head}${chosenSegment}${content}<div class="fs-row fs-bottom">${links}${actions}</div></section>`;
+  }
+  function localCommands() {
+    // Quote each basename for a POSIX shell. End option parsing as well, so a
+    // leading hyphen is always a filename. Never emit an overwrite flag.
+    const quote = (s) => "'" + ("./" + s).replaceAll("'", "'\\''") + "'";
+    const used = new Set(files.map((f) => f.name.toLowerCase()));
+    return files.map((f) => {
+      const stem = f.name.replace(/\.[^.]+$/, '') || f.name;
+      let output = stem + '.encoded.mkv';
+      for (let n = 2; used.has(output.toLowerCase()); n++) output = `${stem}.encoded-${n}.mkv`;
+      used.add(output.toLowerCase());
+      return `ferris-swarm encode --local only --codec ${form.enc.toLowerCase()} --crf ${Number(form.crf)} --preset ${form.preset}${form.checkOnly ? ' --dry-run' : ''} -- ${quote(f.name)} ${quote(output)}`;
+    }).join('\n');
+  }
+  function updateCommands() {
+    const quality = pick('[name="crf"]');
+    const ok = quality.validity.valid;
+    const range = `0–${quality.max}`;
+    pick('.fs-form-error[data-crf]').textContent = ok ? '' :
+      `Use ${quality.step === '1' ? 'a whole number' : 'a value with up to one decimal place'} in the range ${range} for ${form.enc}.`;
+    quality.setAttribute('aria-invalid', String(!ok));
+    pick('[data-act="submit"]').disabled = !ok || !files.length;
+    const commands = pick('[name="commands"]');
+    if (!commands) return;
+    commands.value = ok ? localCommands() : '';
+    pick('[data-act="copy"]').disabled = !ok;
+    pick('.fs-copy-status').textContent = '';
+  }
+  async function copyCommands() {
+    const text = pick('[name="commands"]');
+    const feedback = pick('.fs-copy-status');
+    try {
+      await navigator.clipboard.writeText(text.value);
+      feedback.textContent = files.length === 1 ? 'Command copied.' : 'Commands copied.';
+    } catch {
+      text.focus();
+      text.select();
+      feedback.textContent = 'Text selected. Use your device’s Copy action or press Ctrl+C or ⌘C.';
+    }
+  }
+  function terminalPane() {
+    if (!files.length) return '';
+    const label = files.length === 1 ? 'command' : 'commands';
+    return `<section class="fs-sheet fs-box fs-terminal">
+      <div class="fs-row fs-between">
+        <h2 class="fs-title">Run locally in a terminal</h2>
+        <div class="fs-row"><label><input type="checkbox" name="checkOnly" ${form.checkOnly ? 'checked' : ''}>Dry run</label>
+        ${button('copy', 'Copy ' + label)}</div>
+      </div>
+      <p class="fs-hint">Use Bash or zsh in the folder containing the videos. Encoding stays on this computer. A dry run checks settings without encoding.${files.some((f) => f.sample) ? ' Replace sample filenames with your own.' : ''}</p>
+      <textarea readonly name="commands" aria-label="Local encode ${label}" spellcheck="false" rows="${Math.min(10, files.length * (narrow() ? 6 : 2) + 1)}"></textarea>
+      <p class="fs-copy-status" role="status"></p>
+    </section>`;
   }
   function uploadPane() {
     const c = codec[form.enc];
@@ -1391,20 +1461,21 @@
       (_, k) =>
         `<option value="${k}" ${Number(form.preset) === k ? 'selected' : ''}>${k}${form.enc.startsWith('x') ? ' · ' + presetNames[k] : ''}</option>`,
     ).join('');
-    return `<section class="fs-up" role="group" aria-label="Upload videos"><section class="fs-sheet fs-box"><h2 class="fs-title">Source videos</h2><div class="fs-drop">${svg('upload', 23)}<span>Drop videos here or choose files</span><div class="fs-row">${button('browse', 'Browse files')}<button type="button" class="fs-link" data-act="samples">Use sample videos</button></div><input hidden type="file" name="files" multiple accept="video/*,.mkv,.mov,.m4v,.webm,.ts"></div><div><p class="fs-label">${files.length} ${files.length === 1 ? 'video' : 'videos'} selected</p>${list}</div></section>
+    return `<section class="fs-up" role="group" aria-label="Add videos"><section class="fs-sheet fs-box"><h2 class="fs-title">Source videos</h2><div class="fs-drop">${svg('upload', 23)}<span>Drop videos here or choose files</span><div class="fs-row">${button('browse', 'Browse files')}<button type="button" class="fs-link" data-act="samples">Use sample videos</button></div><input hidden type="file" name="files" multiple accept="video/*,.mkv,.mp4,.mov,.m4v,.webm,.ts,.avi,.m2ts,.mts"></div><div><p class="fs-label">${files.length} ${files.length === 1 ? 'video' : 'videos'} selected</p>${list}</div><p class="fs-form-error">${esc(fileFeedback)}</p></section>
       <section class="fs-sheet fs-box"><h2 class="fs-title">Encode settings</h2><div class="fs-form">
         <label class="fs-field fs-span">Codec<select name="enc">${options}</select></label>
-        <label class="fs-field">Quality (CRF)<input name="crf" type="number" min="0" max="${c[2]}" step="0.1" value="${esc(form.crf)}" required></label>
+        <label class="fs-field">Quality (CRF)<input name="crf" type="number" min="0" max="${c[2]}" step="${form.enc.startsWith('x') ? '0.1' : '1'}" aria-describedby="quality-hint quality-error" value="${esc(form.crf)}" required></label>
         <label class="fs-field">Preset<select name="preset">${presets}</select></label>
-        <p class="fs-hint fs-span">Lower CRF preserves more detail. These settings apply to all selected videos.</p>
-      </div><div class="fs-section"><div class="fs-data"><span class="fs-muted">Container</span><b>Matroska (.mkv)</b></div><div class="fs-data"><span class="fs-muted">Workers</span><span>Automatic</span></div></div>
-      <div class="fs-msg">Keep this tab open until the upload finishes. Encoding continues on the host.</div>
-      <div class="fs-row fs-bottom">${button('back', 'Cancel')}<button class="fs-btn fs-cta" type="button" data-act="submit" ${!files.length ? 'disabled' : ''}>${svg('upload')}Upload &amp; queue${files.length ? ' (' + files.length + ')' : ''}</button></div></section></section>`;
+        <p class="fs-form-error fs-span" id="quality-error" data-crf role="alert"></p>
+        <p class="fs-hint fs-span" id="quality-hint">Lower CRF preserves more detail. ${form.enc.startsWith('x') ? 'Lower' : 'Higher'} presets encode faster. These settings apply to all selected videos.</p>
+      </div><div class="fs-section"><div class="fs-data"><span class="fs-muted">Container</span><b>Matroska (.mkv)</b></div><div class="fs-data"><span class="fs-muted">Demo workers</span><span>Automatic</span></div></div>
+      <div class="fs-msg">This page only simulates a queue. Choose videos to generate a command for the real encoder.</div>
+      <div class="fs-row fs-bottom">${button('back', 'Cancel')}<button class="fs-btn fs-cta" type="button" data-act="submit" ${!files.length ? 'disabled' : ''}>${svg('add')}Add to demo${files.length ? ' (' + files.length + ')' : ''}</button></div></section>${terminalPane()}</section>`;
   }
   function constrainPage() {
     page = Math.max(0, Math.min(page, Math.ceil(current().length / pageSize) - 1));
   }
-  function render(focus) {
+  function render(focus = focusedControl()) {
     const stats = allocate();
     const chosen = current().find((j) => j.id === selected);
     const split = !!chosen;
@@ -1425,24 +1496,44 @@
       if (flash)
         html += `<div class="fs-flash"><span>${esc(flash)}</span>${notice ? square('dismiss', 'Dismiss message', 'close') : ''}</div>`;
       if (!rows.length)
-        html += `<div class="fs-empty">${svg('film', 29)}No videos in the queue.${button('upload', 'Upload videos', 'upload', '', 'fs-cta')}</div>`;
+        html += `<div class="fs-empty">${svg('film', 29)}No videos in the queue.${button('upload', 'Add videos', 'add', '', 'fs-cta')}</div>`;
       else if (chosen) html += `<div class="fs-split">${smallList(rows)}${detail(chosen, stats)}</div>`;
       else html += grid(stats, rows);
       if (!chosen && view === 'queue') html += cluster(stats);
     }
     main.innerHTML = html;
+    if (view === 'upload') updateCommands();
     stage.dataset.view = view;
     if (view === 'queue' && !chosen) {
       const c = stage.querySelector('.fs-nav [data-id="queue"]');
       c?.setAttribute(
         'aria-label',
-        order().length + ' jobs, ' + by('run').length + ' running, ' + by('wait').length + ' waiting',
+        'Queue, ' + order().length + ' jobs, ' + by('run').length + ' running, ' + by('wait').length + ' waiting',
       );
     }
     if (focus) {
-      const el = stage.querySelector(focus);
-      if (el && el.getClientRects().length) el.focus({ preventScroll: true });
+      const el = [...stage.querySelectorAll(focus)].find((button) => button.getClientRects().length && !button.disabled);
+      const fallback = chosen ? pick('[data-act="close"]') : nav.querySelector('[aria-current="page"]');
+      (el || fallback)?.focus({ preventScroll: true });
     }
+  }
+  function leaveForm() {
+    const origin = formOrigin;
+    showTab(origin.view);
+    selected = origin.selected;
+    page = origin.page;
+    inspectedSegment = origin.segment;
+    files = [];
+    fileFeedback = '';
+    formOrigin = null;
+    return origin.focus;
+  }
+  function closeDetail() {
+    const prev = selected;
+    selected = null;
+    inspectedSegment = null;
+    page = Math.floor(current().findIndex((item) => item.id === prev) / (narrow() ? 7 : 8));
+    return `[data-act="open"][data-id="${prev}"]`;
   }
   function gotoJob(j) {
     if (!j) return;
@@ -1493,36 +1584,42 @@
         if (j.uploaded === 100) {
           j.s = 'wait';
           finished++;
-          addEvent('add', j, 'Upload complete. Video added to the queue.');
+          addEvent('add', j, 'Simulated upload complete. Added to the queue.');
         }
       }
       if (finished) {
         fill();
         if (view === 'queue')
-          tell('Upload complete. ' + finished + (finished === 1 ? ' video added.' : ' videos added.'));
+          tell(finished + (finished === 1 ? ' video added' : ' videos added') + ' to the demo queue.' + (playing ? '' : ' Select Play demo to advance the queue.'));
       }
-      if (view === 'queue') {
-        const target = find(selected) || by('send')[0];
-        if (target) page = Math.floor(current().indexOf(target) / pageSize);
-        render();
-      } else if (finished && view !== 'upload') render();
+      if (!choosingOption() && (view === 'queue' || (finished && view !== 'upload'))) render();
       uploadTick();
     }, 700);
   }
   // Only metadata is displayed. File contents never enter the simulation.
   function addFiles(list) {
     let count = 0;
+    const skipped = [];
     for (const f of list) {
-      if (!f.type.startsWith('video/') && !/[.](mkv|mp4|mov|m4v|webm|avi|ts)$/i.test(f.name)) continue;
-      if (files.some((x) => x.name === f.name)) continue;
+      let reason = '';
+      if (!f.type.startsWith('video/') && !/[.](mkv|mp4|mov|m4v|webm|avi|ts|m2ts|mts)$/i.test(f.name))
+        reason = 'unsupported file type';
+      else if (!f.size) reason = 'empty file';
+      else if (/[\u0000-\u001F\u007F]/.test(f.name)) reason = 'rename to remove control characters';
+      else if (files.some((x) => x.name === f.name)) reason = 'name already selected';
+      if (reason) {
+        skipped.push(f.name + ' (' + reason + ')');
+        continue;
+      }
       const mb = f.size / (1024 * 1024);
       files.push({
         name: f.name,
-        size: mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB' : Math.max(0.1, mb).toFixed(1) + ' MB',
+        size: mb >= 1024 ? (mb / 1024).toFixed(1) + ' GiB' : mb >= 1 ? mb.toFixed(1) + ' MiB' : Math.ceil(f.size / 1024) + ' KiB',
       });
       count++;
     }
-    announce.textContent = count ? count + ' videos selected.' : 'Choose another video file.';
+    fileFeedback = skipped.length ? 'Skipped ' + skipped.join(', ') + '.' : '';
+    announce.textContent = (count ? count + (count === 1 ? ' video added. ' : ' videos added. ') : '') + fileFeedback;
     render('[data-act="browse"]');
   }
   stage.addEventListener('dragover', (e) => {
@@ -1539,7 +1636,10 @@
     if (view === 'upload') addFiles(e.dataTransfer.files);
   });
   stage.addEventListener('input', (e) => {
-    if (view === 'upload' && e.target.name === 'crf') form.crf = e.target.value;
+    if (view === 'upload' && e.target.name === 'crf') {
+      form.crf = e.target.value;
+      updateCommands();
+    }
   });
   stage.addEventListener('change', (e) => {
     const el = e.target;
@@ -1559,6 +1659,8 @@
         render('[name="enc"]');
       }
       if (el.name === 'preset') form.preset = Number(el.value);
+      if (el.name === 'checkOnly') form.checkOnly = el.checked;
+      if (el.name === 'preset' || el.name === 'checkOnly') updateCommands();
     }
   });
   function enqueue() {
@@ -1576,12 +1678,13 @@
       res: f.res,
       duration: f.duration,
     }));
+    formOrigin = null;
     jobs.push(...inserted);
     files = [];
     showTab('queue');
     page = Math.floor(current().indexOf(inserted[0]) / (narrow() ? 7 : 8));
     tell('Simulating upload of ' + inserted.length + (inserted.length === 1 ? ' video.' : ' videos.'));
-    render();
+    render('[data-act="dismiss"]');
     uploadTick();
   }
   stage.addEventListener('click', (e) => {
@@ -1599,6 +1702,10 @@
       const dark = appearance === 'Dark' || (appearance === 'System' && screenDark.matches);
       appearance = dark ? 'Light' : 'Dark';
       applyTheme();
+      return;
+    }
+    if (action === 'copy') {
+      copyCommands();
       return;
     }
     if (action === 'submit') {
@@ -1620,23 +1727,18 @@
       case 'reuse':
         setPlaying(false);
         form = nextForm(action === 'reuse' ? j : undefined);
-        lastView = view;
+        formOrigin = { view, page, selected, segment: inspectedSegment, focus };
+        fileFeedback = '';
         view = 'upload';
         files = [];
         focus = '[data-act="browse"]';
         break;
       case 'back':
-        showTab(lastView);
-        focus = '[data-act="upload"]';
+        focus = leaveForm();
         break;
-      case 'close': {
-        const prev = selected;
-        selected = null;
-        const size = narrow() ? 7 : 8;
-        page = Math.floor(current().findIndex((item) => item.id === prev) / size);
-        focus = `[data-act="open"][data-id="${prev}"]`;
+      case 'close':
+        focus = closeDetail();
         break;
-      }
       case 'open':
         gotoJob(j);
         focus = narrow() ? '[name="jobpick"]' : `[data-act="open"][data-id="${id}"]`;
@@ -1799,14 +1901,17 @@
         jobs = jobs.filter((x) => x !== j);
         addEvent('remove', j, action === 'cancel' ? 'Upload canceled.' : 'Removed from the queue.');
         showTab('queue');
+        focus = '[data-act="dismiss"]';
         tell(action === 'cancel' ? 'Upload canceled.' : j.name + ' removed from the queue.');
         break;
       case 'samples':
+        fileFeedback = '';
         for (const [name, size, res, duration] of examples)
-          if (!files.some((f) => f.name === name)) files.push({ name, size, res, duration });
+          if (!files.some((f) => f.name === name)) files.push({ name, size, res, duration, sample: true });
         announce.textContent = files.length + ' videos selected.';
         break;
       case 'omit':
+        fileFeedback = '';
         files.splice(Number(id), 1);
         focus = '[data-act="samples"]';
         break;
@@ -1823,11 +1928,18 @@
       return;
     }
     if (e.key !== 'Escape') return;
-    if (removal) removal = null;
-    else if (view === 'upload') showTab(lastView);
-    else if (selected) selected = null;
-    else notice = '';
-    render('[data-act="nav"][aria-current="page"]');
+    let focus;
+    if (removal) {
+      focus = '[data-act="remove"]';
+      removal = null;
+    } else if (view === 'upload') focus = leaveForm();
+    else if (selected) focus = closeDetail();
+    else if (notice) {
+      notice = '';
+      focus = '[data-act="upload"]';
+    } else return;
+    e.preventDefault();
+    render(focus);
   });
   render();
   screenDark.addEventListener('change', applyTheme);

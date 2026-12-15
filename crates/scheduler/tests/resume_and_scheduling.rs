@@ -91,6 +91,7 @@ impl MediaPipeline for Media {
                 has_audio: false,
                 has_subtitles: false,
                 has_attachments: false,
+                remux: ferris_swarm_domain::chunk::RemuxMetadata::default(),
             })
         })
     }
@@ -818,6 +819,32 @@ async fn local_policy_anchors_or_excludes_and_auto_prefers_remote_capacity() {
     cfg.local_mode = LocalMode::Off;
     let local_only = JobRunner::new(Media::new(1), vec![local]);
     assert_eq!(run(&local_only, &cfg).await.unwrap_err().exit_code(), 3);
+}
+
+#[tokio::test]
+async fn only_never_probes_peers_and_auto_skips_fully_busy_encoder_groups() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = config(tmp.path());
+    let local = Worker::new("local", &[]);
+    let ready = Worker::new("ready", &[]);
+    let busy = Worker::with_version("busy", "2", 8, &[]);
+    let runner = JobRunner::new(Media::new(1), vec![local, busy.clone(), ready.clone()]);
+    let selected = runner
+        .inspect_pool(&cfg.spec, LocalMode::Only, Arc::new(|_| {}))
+        .await
+        .unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].capabilities.worker_id, "local");
+    assert_eq!(busy.probes.load(Ordering::SeqCst), 0);
+    assert_eq!(ready.probes.load(Ordering::SeqCst), 0);
+    busy.probes.store(1, Ordering::SeqCst);
+    busy.busy_on_second_probe.store(true, Ordering::SeqCst);
+    let selected = runner
+        .inspect_pool(&cfg.spec, LocalMode::Auto, Arc::new(|_| {}))
+        .await
+        .unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].capabilities.worker_id, "ready");
 }
 
 #[tokio::test]

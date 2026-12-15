@@ -52,7 +52,19 @@ impl JobRunner {
         mode: ferris_swarm_domain::LocalMode,
         emit: JobEventCallback,
     ) -> Result<Vec<CapabilitiesResponse>, DomainError> {
-        let (_, workers) = cohort::select(&self.executors, spec, mode, None, &emit).await?;
+        self.inspect_pool_for_spec(spec, mode, None, emit).await
+    }
+
+    /// Preview the same encoder fingerprint constraint used by a saved job.
+    pub async fn inspect_pool_for_spec(
+        &self,
+        spec: &EncodeSpec,
+        mode: ferris_swarm_domain::LocalMode,
+        locked: Option<&str>,
+        emit: JobEventCallback,
+    ) -> Result<Vec<CapabilitiesResponse>, DomainError> {
+        spec.validate()?;
+        let (_, workers) = cohort::select(&self.executors, spec, mode, locked, &emit).await?;
         Ok(workers.into_iter().map(|w| w.caps).collect())
     }
 
@@ -97,13 +109,31 @@ impl JobRunner {
                 result = self.media.probe_source(&store.data.source_path) => result?,
             }
         };
+        meta.check_source(&store.data.source_path)?;
         if let ScanState::Complete { total_chunks } = store.data.scan_state {
             store.data.check_end(total_chunks, meta.total_frames)?;
         }
         store.data.locked_compatibility_hash = Some(hash.clone());
+        let saved_count = |store: &ManifestStore| {
+            store
+                .data
+                .chunks
+                .iter()
+                .filter(|record| record.output_sha256.is_some())
+                .count() as u32
+        };
+        let before = saved_count(&store);
         tokio::select! {
             () = cancel.cancelled() => return Err(DomainError::Cancelled),
             result = store.prepare(config.resume_policy == ResumePolicy::Fresh) => result?,
+        }
+        if !store.data.chunks.is_empty() {
+            let reused_chunks = saved_count(&store);
+            emit(JobEvent::SavedChunksChecked {
+                reused_chunks,
+                invalid_chunks: before - reused_chunks,
+                known_chunks: store.data.chunks.len() as u32,
+            });
         }
         store.flush().await?;
 
@@ -142,6 +172,13 @@ impl JobRunner {
             biased;
             () = cancel.cancelled() => return Err(DomainError::Cancelled),
             result = self.media.remux_chunks(&source, &chunks, &meta, &store.data.output_path, cancel.clone()) => result?,
+        }
+        // Publishing has already succeeded. A failed status update must not
+        // report the finished video as a failed encode.
+        store.data.published_output =
+            ferris_swarm_domain::chunk::FileStamp::read(&store.data.output_path).ok();
+        if let Err(error) = store.flush().await {
+            tracing::warn!(%error, "could not save output status");
         }
         emit(JobEvent::JobCompleted {
             output_path: config.output_path,
@@ -378,6 +415,8 @@ impl Job<'_> {
                     }
                 }
                 Some((mut task, index, attempt_id, result)) = running.next(), if !running.is_empty() => {
+                    // Never journal a chunk read from a replacement or growing file.
+                    self.meta.check_source(self.source)?;
                     let worker = &mut workers[index];
                     worker.in_flight -= 1;
                     let worker_id = worker.executor.worker_id().to_owned();

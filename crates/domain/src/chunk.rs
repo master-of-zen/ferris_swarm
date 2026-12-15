@@ -1,7 +1,8 @@
 //! Chunk plans, execution requests, receipts, job config, and progress events.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -155,6 +156,50 @@ pub struct SourceMetadata {
     pub has_audio: bool,
     pub has_subtitles: bool,
     pub has_attachments: bool,
+    /// Client-side information for preserving and checking the original streams.
+    #[serde(default)]
+    pub remux: RemuxMetadata,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemuxMetadata {
+    /// A live check within a single run, never sent to workers or used as a job ID.
+    #[serde(skip)]
+    pub source_stamp: Option<FileStamp>,
+    /// Non-cover video streams. Only the first is encoded.
+    #[serde(default)]
+    pub video_tracks: usize,
+    /// Original video start relative to the container timeline.
+    pub video_offset_us: i64,
+    pub video_title: Option<String>,
+    pub video_language: Option<String>,
+    /// Subtitle ordinals that need conversion from MP4 timed text to Matroska text.
+    pub mov_text_subtitles: Vec<usize>,
+    pub attachment_count: usize,
+    pub covers: Vec<CoverArt>,
+}
+
+impl SourceMetadata {
+    /// A recording that is still being written can invalidate the packet index.
+    pub fn check_source(&self, source: &Path) -> Result<(), DomainError> {
+        if let Some(stamp) = self.remux.source_stamp
+            && FileStamp::read(source).ok() != Some(stamp)
+        {
+            return Err(DomainError::InvalidInput(format!(
+                "{} changed or became unavailable during this job. Wait for the source to finish writing and rerun with --fresh.",
+                source.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// FFmpeg exposes embedded images as attached pictures, separate from ordinary attachments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverArt {
+    pub stream_index: usize,
+    pub filename: String,
+    pub mime_type: String,
 }
 
 /// Verified metadata extracted from an encoded chunk during the client pre-concat probe gate.
@@ -172,7 +217,7 @@ pub struct VerifiedChunkInfo {
     pub color_matrix: Option<String>,
 }
 
-/// Local worker participation policy (`--local auto|on|off`).
+/// Local worker participation policy (`--local auto|on|only|off`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LocalMode {
@@ -181,6 +226,8 @@ pub enum LocalMode {
     Auto,
     /// Always include local worker alongside compatible remote peers.
     On,
+    /// Use this machine exclusively, without probing remote peers.
+    Only,
     /// Never run local encoding; require at least one compatible remote peer.
     Off,
 }
@@ -192,9 +239,10 @@ impl FromStr for LocalMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
             "on" => Ok(Self::On),
+            "only" => Ok(Self::Only),
             "off" => Ok(Self::Off),
             other => Err(DomainError::InvalidEncodeSpec(format!(
-                "invalid local mode '{other}'; expected auto, on, or off"
+                "invalid local mode '{other}'. Choose auto, on, only or off."
             ))),
         }
     }
@@ -210,6 +258,26 @@ pub enum ResumePolicy {
     UseManifestSpec,
     /// Discard any prior job directory and start a fresh encode.
     Fresh,
+}
+
+/// Detect changes to the input under a running job and to its published output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStamp {
+    pub bytes: u64,
+    pub modified: SystemTime,
+}
+
+impl FileStamp {
+    pub fn read(path: &Path) -> std::io::Result<Self> {
+        let metadata = path.symlink_metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::other("expected a regular file"));
+        }
+        Ok(Self {
+            bytes: metadata.len(),
+            modified: metadata.modified()?,
+        })
+    }
 }
 
 /// Configuration for a single `JobRunner` encode execution.
@@ -233,10 +301,31 @@ pub struct JobConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum JobEvent {
+    Preparing {
+        input_path: PathBuf,
+        output_path: PathBuf,
+    },
+    EncodePlan {
+        width: u32,
+        height: u32,
+        total_frames: u64,
+        source_format: String,
+        spec: Box<EncodeSpec>,
+        timed_text_tracks: usize,
+        video_tracks: usize,
+    },
+    DryRunComplete {
+        saved_chunks: usize,
+    },
     PoolResolved {
         codec: Codec,
         active_workers: Vec<String>,
         excluded_workers: Vec<(String, String)>,
+    },
+    SavedChunksChecked {
+        reused_chunks: u32,
+        invalid_chunks: u32,
+        known_chunks: u32,
     },
     ScanProgress {
         emitted_chunks: u32,

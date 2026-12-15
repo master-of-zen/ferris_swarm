@@ -1,8 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
 use ferris_swarm_domain::{
-    ChunkExecutor, DomainError, EncodeSpec, FpsMode, LocalMode, PeerDiscovery, PeerRecord,
-    PeerSource, PixelFormat, RateControl,
+    ChunkExecutor, Codec, DomainError, EncodeSpec, FpsMode, JobEvent, LocalMode, PeerDiscovery,
+    PeerRecord, PeerSource, PixelFormat, RateControl,
 };
 use ferris_swarm_media::FfmpegMediaPipeline;
 use ferris_swarm_scheduler::JobRunner;
@@ -12,12 +12,7 @@ use futures::future::join_all;
 use tokio_util::sync::CancellationToken;
 
 use super::pair;
-use crate::{
-    Result,
-    cli::{Pool, Progress},
-    config::Config,
-    invalid, progress,
-};
+use crate::{Result, cli::Pool, config::Config, invalid};
 
 async fn explicit_peer(endpoint: &str, records: &[PeerRecord]) -> Result<PeerRecord> {
     pair::check_endpoint(endpoint)?;
@@ -44,8 +39,23 @@ async fn explicit_peer(endpoint: &str, records: &[PeerRecord]) -> Result<PeerRec
     Ok(peer)
 }
 
-pub async fn candidates(cfg: &Config, pool: &Pool) -> Result<Vec<Arc<dyn ChunkExecutor>>> {
-    let records = pair::read(&cfg.client.peers_file)?.peers;
+pub async fn candidates(
+    cfg: &Config,
+    pool: &Pool,
+    codec: Codec,
+    show_local: bool,
+) -> Result<Vec<Arc<dyn ChunkExecutor>>> {
+    let mode = pool.local.unwrap_or(cfg.client.local_mode);
+    let records = if mode == LocalMode::Only {
+        if !pool.peers.is_empty() {
+            return Err(invalid(
+                "--local only cannot be combined with --peer. Use --local on to include peers.",
+            ));
+        }
+        Vec::new()
+    } else {
+        pair::read(&cfg.client.peers_file)?.peers
+    };
     let mut paired = Vec::new();
     let mut fixed = Vec::new();
     if pool.peers.is_empty() {
@@ -67,14 +77,16 @@ pub async fn candidates(cfg: &Config, pool: &Pool) -> Result<Vec<Arc<dyn ChunkEx
             }
         }
     }
-    let discovery =
-        LayeredPeerDiscovery::new(paired, fixed, cfg.client.mdns && pool.peers.is_empty());
-    let mode = pool.local.unwrap_or(cfg.client.local_mode);
+    let discovery = LayeredPeerDiscovery::new(
+        paired,
+        fixed,
+        mode != LocalMode::Only && cfg.client.mdns && pool.peers.is_empty(),
+    );
     let local = async {
         if mode == LocalMode::Off {
             return Ok(None);
         }
-        WorkerEngine::initialize_local(cfg.worker.engine("local".into())?)
+        WorkerEngine::initialize_local_for(cfg.worker.engine("local".into())?, &[codec])
             .await
             .map(Some)
     };
@@ -82,13 +94,16 @@ pub async fn candidates(cfg: &Config, pool: &Pool) -> Result<Vec<Arc<dyn ChunkEx
     let mut clients: Vec<Arc<dyn ChunkExecutor>> = Vec::new();
     match local {
         Ok(Some(engine)) => {
-            let slots = engine.capabilities().capabilities.cpu_pool;
-            eprintln!(
-                "local  {} slots × {} threads",
-                slots.total_slots, slots.threads_per_slot
-            );
+            if show_local {
+                let slots = engine.capabilities().capabilities.cpu_pool;
+                eprintln!(
+                    "local  CPU slots {} · threads per slot {}",
+                    slots.total_slots, slots.threads_per_slot
+                );
+            }
             clients.push(Arc::new(LocalChunkExecutor::new(Arc::new(engine))));
         },
+        Err(error) if matches!(mode, LocalMode::Only | LocalMode::On) => return Err(error),
         Err(error) => eprintln!("local  error  {error}"),
         Ok(None) => (),
     }
@@ -122,23 +137,43 @@ pub async fn run(cfg: &Config, pool: Pool, cancel: CancellationToken) -> Result<
         color: ferris_swarm_domain::ColorMetadata::default(),
         codec_options: std::collections::BTreeMap::new(),
     };
+    spec.validate()?;
     let mode = pool.local.unwrap_or(cfg.client.local_mode);
     let listing = async {
-        let workers = candidates(cfg, &pool).await?;
+        let workers = candidates(cfg, &pool, spec.codec, false).await?;
         let runner = JobRunner::new(Arc::new(FfmpegMediaPipeline::default()), workers);
         let active = runner
-            .inspect_pool(&spec, mode, progress::renderer(Progress::Plain))
+            .inspect_pool(
+                &spec,
+                mode,
+                Arc::new(|event| {
+                    if let JobEvent::PoolResolved {
+                        excluded_workers, ..
+                    } = event
+                    {
+                        for (id, reason) in excluded_workers {
+                            println!("{id}  excluded  {reason}");
+                        }
+                    }
+                }),
+            )
             .await?;
         for response in active {
             let caps = response.capabilities;
             println!(
-                "{}  {} {}  FFmpeg {}  {}/{} slots free",
+                "{}  {}  {} {}  FFmpeg {}  {}/{} slots free  {} threads/slot",
                 caps.worker_id,
+                if response.capacity.free_slots == 0 {
+                    "busy"
+                } else {
+                    "ready"
+                },
                 spec.codec,
                 caps.encoder_versions[&spec.codec],
                 caps.ffmpeg_version,
                 response.capacity.free_slots,
-                response.capacity.total_slots
+                response.capacity.total_slots,
+                caps.cpu_pool.threads_per_slot
             );
         }
         Ok(())

@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use ferris_swarm_domain::chunk::truncate_tail_utf8;
 use ferris_swarm_domain::{ChunkProgress, DomainError, MAX_STDERR_TAIL_BYTES, ProgressCallback};
-use ferris_swarm_media::ffmpeg_cmd::redact_host_paths;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use ferris_swarm_media::ffmpeg_cmd::{capture_stderr, redact_host_paths};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -48,29 +48,7 @@ pub async fn run_ffmpeg_with_progress(
         .stdout
         .take()
         .ok_or_else(|| DomainError::Io("ffmpeg stdout unavailable".into()))?;
-    let mut stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| DomainError::Io("ffmpeg stderr unavailable".into()))?;
-
-    // Drain stderr concurrently into a bounded buffer so the child never blocks on a full pipe.
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let mut chunk = [0_u8; 8192];
-        loop {
-            match stderr.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    buf.extend_from_slice(&chunk[..n]);
-                    if buf.len() > MAX_STDERR_TAIL_BYTES * 2 {
-                        let drop_len = buf.len() - MAX_STDERR_TAIL_BYTES;
-                        buf.drain(..drop_len);
-                    }
-                },
-            }
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    let stderr_task = capture_stderr(&mut child)?;
 
     let mut lines = BufReader::new(stdout).lines();
     let mut cur = ChunkProgress {

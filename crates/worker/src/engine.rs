@@ -7,11 +7,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferris_swarm_domain::{
-    BoxFuture, CapabilitiesResponse, ChunkExecutor, ChunkPayload, ChunkReceipt, DomainError,
+    BoxFuture, CapabilitiesResponse, ChunkExecutor, ChunkPayload, ChunkReceipt, Codec, DomainError,
     EncodeChunkRequest, PROTOCOL_VERSION, PixelFormat, ProgressCallback, WorkerCapabilities,
 };
 use ferris_swarm_media::ffmpeg_cmd::{build_encode_argv, sanitize_argv};
-use ferris_swarm_media::probe::{probe_encoder_versions, probe_ffmpeg_version, probe_input_bounds};
+use ferris_swarm_media::probe::{
+    probe_encoder_versions_for, probe_ffmpeg_version, probe_input_bounds,
+};
 use ferris_swarm_media::splitter::hash_file_sha256;
 use ferris_swarm_media::{InputBoundsConfig, MediaTools};
 use tokio::sync::OwnedSemaphorePermit;
@@ -134,11 +136,19 @@ pub struct WorkerEngine {
 
 impl WorkerEngine {
     /// Keep local job locks independent across concurrent CLI processes.
-    pub async fn initialize_local(mut config: WorkerConfig) -> Result<Self, DomainError> {
+    pub async fn initialize_local(config: WorkerConfig) -> Result<Self, DomainError> {
+        Self::initialize_local_for(config, &Codec::ALL).await
+    }
+
+    /// A one-shot CLI job can skip the other encoders' startup tests.
+    pub async fn initialize_local_for(
+        mut config: WorkerConfig,
+        codecs: &[Codec],
+    ) -> Result<Self, DomainError> {
         std::fs::create_dir_all(&config.temp_dir)?;
         let scratch = tempfile::tempdir_in(&config.temp_dir)?;
         config.temp_dir = scratch.path().to_owned();
-        let mut engine = Self::initialize(config).await?;
+        let mut engine = Self::initialize_for(config, codecs).await?;
         engine.local_scratch = Some(scratch);
         Ok(engine)
     }
@@ -146,10 +156,15 @@ impl WorkerEngine {
     /// Probes local `ffmpeg` and encoder versions, acquires an exclusive worker lease-directory
     /// lock, and sweeps orphaned subdirectories left by prior crashes.
     pub async fn initialize(config: WorkerConfig) -> Result<Self, DomainError> {
+        Self::initialize_for(config, &Codec::ALL).await
+    }
+
+    async fn initialize_for(config: WorkerConfig, codecs: &[Codec]) -> Result<Self, DomainError> {
         config.tools.ensure_available()?;
 
         let ffmpeg_version = probe_ffmpeg_version(&config.tools).await?;
-        let encoder_versions = probe_encoder_versions(&config.tools, &ffmpeg_version).await;
+        let encoder_versions =
+            probe_encoder_versions_for(&config.tools, &ffmpeg_version, codecs).await;
 
         let leases_root = config.temp_dir.join("leases").join(&config.worker_id);
         std::fs::create_dir_all(&leases_root).map_err(|err| {

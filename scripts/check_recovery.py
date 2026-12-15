@@ -13,7 +13,8 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 
-BIN = Path(__file__).resolve().parents[1] / "target/release/ferris-swarm"
+ROOT = Path(__file__).resolve().parents[1]
+BIN = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve() / "release/ferris-swarm"
 HOST = "127.0.0.1"
 PIPE = asyncio.subprocess.PIPE
 SECONDS = 16
@@ -252,24 +253,35 @@ async def scenario(root, source, case, codec):
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--codec", choices=("x264", "x265", "svt-av1", "aom-av1"), default="x264")
+    parser.add_argument("--timeout", type=int, default=180, help="Seconds allowed per case (default 180)")
     parser.add_argument("cases", nargs="*", metavar="CASE", help=", ".join(CASES))
     args = parser.parse_args()
     if not set(args.cases).issubset(CASES):
         parser.error("choose from " + ", ".join(CASES))
+    if args.timeout < 1:
+        parser.error("--timeout must be a positive number of seconds")
     if not __debug__:
         parser.error("assertions must be enabled")
     if not BIN.exists():
         raise SystemExit("Build ferris-swarm with cargo build --release --locked first")
+    # Each test worker runs in a separate session. Unwind the exit stack
+    # on termination so a stopped test cannot leave a worker listening.
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         source = root / "input.mkv"
         fixture(source)
         for case in args.cases or CASES:
             with tempfile.TemporaryDirectory(dir=root) as workspace:
-                async with asyncio.timeout(180):
+                async with asyncio.timeout(args.timeout):
                     await scenario(Path(workspace), source, case, args.codec)
             print(f"PASS {args.codec} {case}", flush=True)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except asyncio.CancelledError:
+        raise SystemExit(128 + signal.SIGTERM) from None
+    except KeyboardInterrupt:
+        raise SystemExit(128 + signal.SIGINT) from None

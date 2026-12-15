@@ -12,6 +12,7 @@ target/
 # Local test media artifacts
 *.mkv
 *.mp4
+__pycache__/
 Roadmap.md
 
 # In-chat progress reports

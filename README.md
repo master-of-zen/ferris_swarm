@@ -2,17 +2,44 @@
 
 Ferris Swarm splits video at scene boundaries, encodes the scenes on compatible CPUs, verifies the chunks, then remuxes the video with the original audio, subtitles and attachments into Matroska. The same binary runs locally, manages remote jobs and serves as a worker.
 
-## First encode
+[User walkthrough and known limits](docs/user-walkthrough.md) · [Worker discovery](MDNS_IMPLEMENTATION.md) · [Offline prototype](#web-ui-prototype)
 
-Install Rust 1.95 or newer and put `ffmpeg` and `ffprobe` on your PATH. The default encoder is `libsvtav1`. Check the available encoders with `ffmpeg -encoders`. Building the TLS dependencies also needs a C compiler and CMake.
+## Try it on this computer
+
+Install Rust 1.95 or newer, a C compiler and CMake. Put `ffmpeg` and `ffprobe` on your PATH. Check `ffmpeg -encoders` for `libsvtav1` (default), `libaom-av1`, `libx264` or `libx265`.
+
+For a first run without personal media, run `./demo_zero_config.sh` from this checkout in Bash. It builds the binary, creates a three-second test video, encodes it locally, checks all 72 frames and compares the audio byte for byte. It removes its temporary files on exit. Use `./demo_zero_config.sh x264` if you have libx264 instead of SVT-AV1.
+
+## Encode your own file
+
+Start with a preview. Replace `input.mp4` with a file you have and choose a new `.mkv` destination.
 
 ```sh
 cargo build --release --locked --bin ferris-swarm
 export PATH="$PWD/target/release:$PATH"
-ferris-swarm encode input.mkv output.mkv
+ferris-swarm encode input.mp4 output.mkv --local only --dry-run
+ferris-swarm encode input.mp4 output.mkv --local only
 ```
 
-With no paired workers, encoding runs in process. The default is SVT-AV1 at CRF 28 with preset 6. The input determines frame cadence, color metadata and supported pixel format. Use a different output path from the input. A successful remux replaces the destination.
+The preview scans the input packets, checks settings and compatible workers and reports the planned conversion. It tests write access with a temporary file in the nearest existing output directory. It sends no video, creates no job or destination, and skips scene detection and final muxing. Saved chunk counts come from the job record. The actual encode verifies their hashes. `--local only` skips saved peers and LAN discovery. Omitting it allows compatible remote workers by default.
+
+Ferris Swarm encodes the first video track other than cover art. It keeps the source timing, applies display rotation, copies compatible audio, subtitles, chapters and attachments, and preserves embedded covers. MP4 timed text (`mov_text`) is converted to SubRip in Matroska. Some styling may be lost. Additional video angles are omitted.
+
+**Existing files are protected.** Choose a different filename or pass `--overwrite` to replace an existing destination after a successful remux. A rerun can replace its own previous result when the job record, file size and modification time still match. Older jobs without this record need explicit permission. The input and output must be different files.
+
+Finish copying or recording the source before starting. If its size or modification time changes during the job, Ferris Swarm stops before publishing the new output. Once the source is stable, use `--fresh` to rebuild the job.
+
+## Choose speed and quality
+
+The default is SVT-AV1 at CRF 28 with preset 6. Lower CRF usually keeps more detail and produces larger files. CRF values are specific to each codec.
+
+| Codec | CRF | Preset range | Default preset | Faster direction |
+| --- | --- | --- | --- | --- |
+| `svt-av1` | 0–63, whole numbers | 0–13 | 6 | Higher |
+| `aom-av1` | 0–63, whole numbers | 0–8 | 4 | Higher |
+| `x264` or `x265` | 0–51, tenths allowed | 0–9 | 5 (medium) | Lower |
+
+The source sets the color metadata and pixel format when supported. Both `yuv420p` and `yuv420p10le` work with all four codecs. Non-SVT encoders also accept `yuv422p10le` and `yuv444p10le`. Use `--pixel-format` to convert explicitly.
 
 ```sh
 ferris-swarm encode input.mkv small.mkv --codec svt-av1 --crf 30 --preset 7
@@ -21,15 +48,21 @@ ferris-swarm encode input.mkv movie.mkv --codec x265 --codec-option keyint=120
 ferris-swarm encode --help
 ```
 
-Supported codecs are `svt-av1`, `aom-av1`, `x265` and `x264`. Each accepts a validated set of options in [spec.rs](crates/domain/src/spec.rs). Use `--progress plain` for line output or `--progress json` for one JSON event per line on stdout. Diagnostics go to stderr.
+Repeat `--codec-option KEY=VALUE` for additional settings. Examples include `film-grain=8` for SVT, `tune=ssim` for AOM and `keyint=120` for x264 or x265. See [spec.rs](crates/domain/src/spec.rs) for all allowed options and ranges.
+
+Use `--progress plain` for line output or `--progress json` for one JSON event per line on stdout. Diagnostics go to stderr. A preview ends with `dry_run_complete`. On a real run, `saved_chunks_checked` reports how many verified chunks will be reused and how many need repair.
 
 ## Web UI prototype
 
-Open [docs/designs/web-ui.html](docs/designs/web-ui.html) from a local checkout in a browser. Select **Demo** to advance the simulated queue. Select a machine and a segment to inspect the file, or use **Matrix** to see how workers share jobs. **Timing** compares transfer and encoding times. **Events** shows interruptions and retries.
+Open [docs/designs/web-ui.html](docs/designs/web-ui.html) from a local checkout in a browser. Select **Play demo** to advance the simulated queue. Select a machine and a segment to inspect the file, or use **Matrix** to see how workers share jobs. **Timing** compares transfer and encoding times. **Events** shows interruptions and retries.
 
-The prototype runs offline and uses sample telemetry. File selection stays in the browser. It never uploads or encodes media or connects to workers. Reload the page to reset the demo.
+Select **Add videos** to choose files and settings. **Add to demo** changes the simulation. To encode for real, use **Copy command** and run it in Bash or zsh in the directory containing the files, with `ferris-swarm` on your PATH. The generated commands use `--local only`. Check **Dry run** to preview first.
+
+The prototype runs offline with sample telemetry. File selection stays in the browser. It never uploads or encodes media or connects to workers. Reload the page to reset the demo.
 
 ## Add a worker
+
+See [Finding workers on a LAN](MDNS_IMPLEMENTATION.md) for discovery troubleshooting or run `./test_mdns.sh` on Linux to try pairing and a remote encode on an isolated virtual network.
 
 On the encoding host, run the worker in a private terminal.
 
@@ -51,9 +84,12 @@ ferris-swarm encode input.mkv distributed.mkv --local auto
 | --- | --- |
 | `auto` | Prefer compatible remote workers, with a local fallback when none are ready at startup. |
 | `on` | Require the local encoder and include matching peers. |
+| `only` | Use this computer alone, ignoring saved workers and skipping discovery. |
 | `off` | Require a compatible remote pool. |
 
 Repeat `--peer https://host:8443` to select specific saved endpoints. For an unsaved endpoint, supply `FERRIS_SWARM_TOKEN` and a publicly trusted TLS certificate. LAN discovery can refresh pinned peer addresses. Unknown peers appear as unpaired. Use `--no-mdns` for static networks. Workers own their CPU slots, reject oversized uploads and tell saturated clients when to retry.
+
+Run `ferris-swarm workers --saved` to list saved IDs and endpoints offline. Use `ferris-swarm unpair WORKER_ID` with the full ID to remove a pairing on this client. The worker's credentials stay valid. Manage static entries directly in `peers.toml`.
 
 Each worker divides the host's physical core count across its slots. For SVT-AV1, Ferris Swarm converts each slot's budget to a [parallelism level](https://gitlab.com/AOMediaCodec/SVT-AV1/-/merge_requests/2315) from 1 to 6. The level guides thread and buffer allocation. Actual thread counts can exceed the budget. Run one worker per host to avoid having several processes each budget for the entire CPU.
 
@@ -63,15 +99,15 @@ If a worker disconnects, the scheduler pauses uploads to that worker and checks 
 
 If every worker goes offline, the client exits with code 1. Restore a matching worker and rerun the same encode command. You can also press Ctrl+C and resume this way. The client records verified chunks before reporting completion and rechecks their hashes on restart, even after an abrupt client exit.
 
-A settings mismatch prints the differences and exits with code 5. Use `--resume` to keep the saved settings or `--fresh` to discard that job's progress and start over. The job also retains the original encoder compatibility fingerprint. If the available encoder builds change, restore a matching worker or start fresh.
+A settings mismatch prints the differences and exits with code 5. Use `--resume` to keep an existing job's settings, or `--fresh` to discard its progress and start over. Use the same source, destination and work directory. The job also retains the original encoder compatibility fingerprint. If the available encoder builds change, restore a matching worker or start fresh. `--fresh` alone never authorizes replacing an unrelated file.
 
 ```sh
-ferris-swarm encode input.mkv output.mkv --resume
+ferris-swarm encode input.mp4 output.mkv --local only --resume
 ferris-swarm clean
 ferris-swarm clean --remove "$JOB_KEY"
 ```
 
-Set `JOB_KEY` to a full key from the listing. Removal deletes saved chunks, the manifest and attempt logs for that job. Active jobs are locked. The output file stays in place. Use the same `--work-dir` for encoding and cleanup.
+The listing shows source and destination, settings, recorded chunks, job status and cache size. Set `JOB_KEY` to the full key at the start of a job's line. Removal deletes saved chunks, the manifest and attempt logs for that job. Active jobs are locked. The output file stays in place. Use the same `--work-dir` for encoding and cleanup.
 
 ## Configuration and storage
 
@@ -108,7 +144,9 @@ docker run --rm -p 8443:8443 -v swarm-data:/data ferris-swarm \
 
 ## Migration and diagnostics
 
-The unified binary replaces the old gRPC client, node and constellation executables. Move legacy `nodes.toml` aside, replace old config files with `init` and pair each worker. Replace client `--slots` with worker `--cpu-slots`. Replace raw `--encoder-params` with typed flags. The legacy crates remain outside the Cargo workspace.
+The unified binary replaces the old gRPC client, node and constellation executables. Move legacy `nodes.toml` aside, replace old config files with `init` and pair each worker. Replace client `--slots` with worker `--cpu-slots`. Replace raw `--encoder-params` with typed flags. The legacy crates remain outside the Cargo workspace. Scripts referring to those executables, including `deploy_nodes.sh` and the old `entrypoint.sh`, belong to that previous architecture. Use the commands above for this workspace.
+
+For x264, `workers --codec x264` now reports the encoder core and revision when available. A job saved with only an FFmpeg version as its fingerprint can require the previous worker build to finish. Use `--fresh` if you intend to re-encode that job. Keep the client and workers on the same version when using the timing and rotation fixes.
 
 | Exit | Meaning |
 | --- | --- |
@@ -122,6 +160,14 @@ The unified binary replaces the old gRPC client, node and constellation executab
 
 Run `cargo test --workspace --locked` with FFmpeg including libx264 and libsvtav1, ffprobe and permission to bind loopback sockets. The transport and CLI tests start isolated workers on ephemeral ports.
 
+For the optional browser checks, use Node.js with the `playwright` package and its Chromium browser installed. Run `node scripts/check_web_ui.cjs`. You can set `CHROMIUM_BIN` to an existing Chromium executable. The checks open the local HTML file at four widths and fail on unexpected network requests.
+
+## Check media on one machine
+
+After building the release binary, run `python3 scripts/check_media.py` on Unix with Python 3.11 or newer. This optional check needs FFmpeg with libx264 including 10-bit support, libx265, libvpx-vp9, libsvtav1, libopus, ProRes and the standard audio and video encoders.
+
+The script generates 13 clips in a temporary directory, including a delayed video track, a recording with a pause, 10-bit HDR material and two languages. It encodes each to H.264 locally and on a paired loopback worker. It compares frame counts, relative timestamps, decoded brightness, color tags, audio start times and audio payloads. For multiple audio tracks it also checks language, title and default selection. No personal media or existing worker configuration is used.
+
 ## Test recovery on one machine
 
 On Unix with Python 3.11 or newer, run the release CLI against temporary workers. The test uses loopback, disables discovery and keeps pairing data in temporary directories. It stops only the process groups it starts.
@@ -132,6 +178,8 @@ python3 scripts/check_recovery.py
 ```
 
 Run specific cases by appending their names, for example `python3 scripts/check_recovery.py crash client`. The test uses x264 by default. To check another installed encoder, run `python3 scripts/check_recovery.py --codec svt-av1 crash` or select `x265` or `aom-av1`.
+
+The limit is 180 seconds per case. For a slower encoder, give the test more time with `python3 scripts/check_recovery.py --codec aom-av1 --timeout 480 stall`.
 
 | Case | Fault and expected recovery |
 | --- | --- |

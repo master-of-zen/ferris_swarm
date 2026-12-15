@@ -5,6 +5,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ferris_swarm_domain::chunk::FileStamp;
 use ferris_swarm_domain::traits::SplitOptions;
 use ferris_swarm_domain::{
     ChunkPlan, ChunkReceipt, DomainError, EncodeSpec, JobConfig, MediaPipeline, SPLITTER_VERSION,
@@ -34,20 +35,7 @@ impl Identity {
     fn read(source: &Path, output: &Path) -> io::Result<Self> {
         const WINDOW: u64 = 64 * 1024;
         let source = source.canonicalize()?;
-        let output = if output.try_exists()? {
-            output.canonicalize()?
-        } else {
-            let parent = output
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            fs::create_dir_all(parent)?;
-            parent.canonicalize()?.join(
-                output
-                    .file_name()
-                    .ok_or_else(|| io::Error::other("missing output filename"))?,
-            )
-        };
+        let output = output_location(output)?;
         if source == output || output.is_dir() {
             return Err(io::Error::other(
                 "output must be a file distinct from the source",
@@ -82,6 +70,37 @@ impl Identity {
     }
 }
 
+// Deriving a job key for a preview must not create output directories. Resolve
+// symlinks in the existing ancestor, then append the still-missing components.
+fn output_location(output: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(output)?;
+    let mut ancestor = absolute.as_path();
+    while !ancestor.try_exists()? {
+        ancestor = ancestor
+            .parent()
+            .ok_or_else(|| io::Error::other("missing output parent"))?;
+    }
+    if ancestor != absolute && !ancestor.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} is not a directory",
+            ancestor.display()
+        )));
+    }
+    let mut resolved = ancestor.canonicalize()?;
+    for component in absolute
+        .strip_prefix(ancestor)
+        .expect("ancestor is a prefix")
+        .components()
+    {
+        if component == std::path::Component::ParentDir {
+            resolved.pop();
+        } else {
+            resolved.push(component);
+        }
+    }
+    Ok(resolved)
+}
+
 /// Computes the stable work directory name, independent of encoding flags.
 pub fn compute_job_key(source: &Path, output: &Path) -> Result<String, DomainError> {
     Identity::read(source, output)
@@ -108,6 +127,22 @@ pub(crate) struct Manifest {
     pub locked_compatibility_hash: Option<String>,
     pub scan_state: ScanState,
     pub chunks: Vec<ChunkRecord>,
+    #[serde(default)]
+    pub published_output: Option<FileStamp>,
+}
+
+/// A read-only view of saved progress, including completions recorded between snapshots.
+/// Counts describe the journal. Resuming separately rechecks the files on disk.
+#[derive(Debug)]
+pub struct SavedJob {
+    pub source: PathBuf,
+    pub output: PathBuf,
+    pub spec: EncodeSpec,
+    pub compatibility_hash: Option<String>,
+    pub scan_complete: bool,
+    pub planned: usize,
+    pub committed: usize,
+    pub published_output: Option<FileStamp>,
 }
 
 impl Manifest {
@@ -150,11 +185,7 @@ impl Manifest {
         }
     }
 
-    fn check_resume_compatibility(
-        &self,
-        id: &Identity,
-        cfg: &JobConfig,
-    ) -> Result<(), DomainError> {
+    fn check_resume_compatibility(&self, id: &Identity) -> Result<(), DomainError> {
         if self.job_id != id.key
             || self.output_path != id.output
             || self.source_size != id.size
@@ -168,12 +199,6 @@ impl Manifest {
             return Err(DomainError::InvalidInput(
                 "incompatible manifest, use --fresh".into(),
             ));
-        }
-        if cfg.resume_policy == ResumePolicy::Safe {
-            let diffs = self.encode_spec.diff(&cfg.spec);
-            if !diffs.is_empty() {
-                return Err(DomainError::ResumeSpecMismatch { diffs });
-            }
         }
         for (i, record) in self.chunks.iter().enumerate() {
             check_plan(&self.chunks[..i], &record.plan)?;
@@ -237,13 +262,16 @@ fn check_plan(previous: &[ChunkRecord], plan: &ChunkPlan) -> Result<(), DomainEr
 
 /// Releases the job lock when the last owner finishes using the job directory.
 #[derive(Debug)]
-pub struct JobLock(File);
+pub struct JobLock {
+    file: File,
+    dir: PathBuf,
+}
 
 impl Drop for JobLock {
     fn drop(&mut self) {
         // A concurrent subprocess launch can briefly inherit the descriptor before exec.
         // Unlock explicitly so an immediate resume need not wait for that copy to close.
-        if let Err(error) = self.0.unlock() {
+        if let Err(error) = self.file.unlock() {
             tracing::warn!(%error, "failed to unlock job");
         }
     }
@@ -258,7 +286,83 @@ pub struct ManifestStore {
     recorded_plans: usize,
 }
 
+impl JobLock {
+    // Use the locked directory for all reads, including read-only inspection.
+    fn snapshot(&self) -> Result<Manifest, DomainError> {
+        let path = self.dir.join("manifest.json");
+        if !path.symlink_metadata()?.is_file() {
+            return Err(DomainError::InvalidInput(
+                "expected a regular manifest file".into(),
+            ));
+        }
+        let saved: Manifest = serde_json::from_slice(&fs::read(path)?).map_err(|e| {
+            DomainError::InvalidInput(format!("invalid manifest: {e}. Use --fresh to start over."))
+        })?;
+        if self.dir.file_name().and_then(|n| n.to_str()) != Some(saved.job_id.as_str()) {
+            return Err(DomainError::InvalidInput(
+                "job ID does not match its directory".into(),
+            ));
+        }
+        Ok(saved)
+    }
+
+    fn resumable(&self, id: &Identity) -> Result<Manifest, DomainError> {
+        let mut saved = self.snapshot()?;
+        saved.check_resume_compatibility(id)?;
+        saved.replay_commits(&self.dir)?;
+        Ok(saved)
+    }
+
+    /// Inspect the on-disk records even when the source has been moved or deleted.
+    pub fn inspect(&self) -> Result<SavedJob, DomainError> {
+        let mut saved = self.snapshot()?;
+        saved.replay_commits(&self.dir)?;
+        Ok(saved.into())
+    }
+}
+
+impl From<Manifest> for SavedJob {
+    fn from(saved: Manifest) -> Self {
+        Self {
+            source: saved.source_path,
+            output: saved.output_path,
+            spec: saved.encode_spec,
+            compatibility_hash: saved.locked_compatibility_hash,
+            scan_complete: matches!(saved.scan_state, ScanState::Complete { .. }),
+            planned: saved.chunks.len(),
+            committed: saved
+                .chunks
+                .iter()
+                .filter(|c| c.output_sha256.is_some())
+                .count(),
+            published_output: saved.published_output,
+        }
+    }
+}
+
 impl ManifestStore {
+    /// Check the same source identity, scan and journal as a real resume, without
+    /// creating a job or output directory. A fresh run only needs the output stamp.
+    pub fn preview(
+        root: &Path,
+        source: &Path,
+        output: &Path,
+        policy: ResumePolicy,
+    ) -> Result<Option<SavedJob>, DomainError> {
+        let id = Identity::read(source, output)?;
+        let dir = root.join(&id.key);
+        if !dir.join("manifest.json").try_exists()? {
+            return Ok(None);
+        }
+        let lock = Self::try_lock(&dir)?;
+        let saved = if policy == ResumePolicy::Fresh {
+            lock.snapshot()?
+        } else {
+            lock.resumable(&id)?
+        };
+        Ok(Some(saved.into()))
+    }
+
     /// Acquires the same non-blocking lock used by a running job. Keep it alive while cleaning.
     pub fn try_lock(dir: &Path) -> Result<JobLock, DomainError> {
         let file = File::options()
@@ -269,10 +373,21 @@ impl ManifestStore {
             .open(dir.join(".lock"))?;
         file.try_lock()
             .map_err(|err| DomainError::Io(format!("cannot lock {}: {err}", dir.display())))?;
-        Ok(JobLock(file))
+        Ok(JobLock {
+            file,
+            dir: dir.to_owned(),
+        })
     }
 
     pub(crate) fn open(cfg: &JobConfig) -> Result<Self, DomainError> {
+        if let Some(parent) = cfg.output_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                DomainError::Io(format!(
+                    "cannot create output directory {} ({err})",
+                    parent.display()
+                ))
+            })?;
+        }
         let id = Identity::read(&cfg.source_path, &cfg.output_path)?;
         let dir = cfg.work_dir.join(&id.key);
         fs::create_dir_all(&dir)?;
@@ -285,13 +400,19 @@ impl ManifestStore {
         let lock = Arc::new(Self::try_lock(&dir)?);
         let path = dir.join("manifest.json");
         let data = if cfg.resume_policy != ResumePolicy::Fresh && path.try_exists()? {
-            let bytes = fs::read(&path)?;
-            let mut saved: Manifest = serde_json::from_slice(&bytes)
-                .map_err(|e| DomainError::InvalidInput(format!("invalid manifest: {e}")))?;
-            saved.check_resume_compatibility(&id, cfg)?;
-            saved.replay_commits(&dir)?;
+            let mut saved = lock.resumable(&id)?;
+            if cfg.resume_policy == ResumePolicy::Safe {
+                let diffs = saved.encode_spec.diff(&cfg.spec);
+                if !diffs.is_empty() {
+                    return Err(DomainError::ResumeSpecMismatch { diffs });
+                }
+            }
             saved.source_path = id.source;
             saved
+        } else if cfg.resume_policy == ResumePolicy::UseManifestSpec {
+            return Err(DomainError::InvalidEncodeSpec(
+                "no saved job for these paths. Check --work-dir or omit --resume to start a new job.".into(),
+            ));
         } else {
             Manifest {
                 job_id: id.key,
@@ -315,6 +436,7 @@ impl ManifestStore {
                     last_emitted_end_pts_us: 0,
                 },
                 chunks: Vec::new(),
+                published_output: None,
             }
         };
         data.encode_spec.validate()?;
@@ -481,7 +603,7 @@ mod tests {
     fn duplicate_descriptor_does_not_hold_a_finished_jobs_lock() {
         let dir = tempfile::tempdir().unwrap();
         let owner = ManifestStore::try_lock(dir.path()).unwrap();
-        let inherited = owner.0.try_clone().unwrap();
+        let inherited = owner.file.try_clone().unwrap();
         assert!(ManifestStore::try_lock(dir.path()).is_err());
         drop(owner);
         let resumed = ManifestStore::try_lock(dir.path()).unwrap();

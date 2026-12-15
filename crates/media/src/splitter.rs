@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufReader, Read};
 use std::path::Path;
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 
 use av_scenechange::av_decoders::{Decoder, DecoderError, DecoderImpl};
@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::MediaTools;
-use crate::ffmpeg_cmd::format_us_as_seconds;
+use crate::ffmpeg_cmd::{capture_stderr, diagnostic, format_us_as_seconds};
 use crate::probe::{SourceIndex, index_source};
 
 /// Represents one raw scene interval `[start_frame .. end_frame)` before sub-GOP merging.
@@ -38,6 +38,17 @@ pub async fn run_incremental_split(
     cancel: CancellationToken,
 ) -> Result<u32, DomainError> {
     let index = index_source(tools, source).await?;
+    split_indexed(tools, source, &index, options, on_chunk, cancel).await
+}
+
+pub(crate) async fn split_indexed(
+    tools: &MediaTools,
+    source: &Path,
+    index: &SourceIndex,
+    options: SplitOptions,
+    on_chunk: ChunkPlanCallback,
+    cancel: CancellationToken,
+) -> Result<u32, DomainError> {
     let total_frames = index.metadata.total_frames;
     if total_frames == 0 {
         return Err(DomainError::MediaProbeFailed(
@@ -50,10 +61,11 @@ pub async fn run_incremental_split(
     let (cut_tx, mut cut_rx) = mpsc::channel::<u64>(64);
     let ffmpeg_bin = tools.ffmpeg_bin.clone();
     let source_path = source.to_path_buf();
-    let cancel_bg = cancel.clone();
+    let cancel_bg = cancel.child_token();
+    let _stop_scan = cancel_bg.clone().drop_guard();
 
-    let scan_handle = tokio::task::spawn_blocking(move || {
-        detect_cuts_incremental(&ffmpeg_bin, &source_path, &cut_tx, &cancel_bg)
+    let scan_handle = tokio::spawn(async move {
+        detect_cuts_incremental(&ffmpeg_bin, &source_path, cut_tx, cancel_bg).await
     });
 
     // GOP-window sub-GOP merging state.
@@ -62,7 +74,7 @@ pub async fn run_incremental_split(
     let mut current_scene_start: u64 = 0;
 
     let flush_pending = |pending: &mut Vec<RawScene>, next_id: &mut u32| -> Vec<ChunkPlan> {
-        let plans = merge_gop_window(&index, pending, &options, next_id);
+        let plans = merge_gop_window(index, pending, &options, next_id);
         pending.clear();
         plans
     };
@@ -222,16 +234,24 @@ fn merge_gop_window(
 
 /// Runs `ffmpeg` downscaled Y4M pipe into `av_scenechange::SceneChangeDetector` frame-by-frame,
 /// emitting scene cut frame indices incrementally over `cut_tx`.
-fn detect_cuts_incremental(
+async fn detect_cuts_incremental(
     ffmpeg_bin: &Path,
     source: &Path,
-    cut_tx: &mpsc::Sender<u64>,
-    cancel: &CancellationToken,
+    cut_tx: mpsc::Sender<u64>,
+    cancel: CancellationToken,
 ) -> Result<(), DomainError> {
-    let mut child = StdCommand::new(ffmpeg_bin)
+    // Keep the process in the async task so Ctrl+C can interrupt a decoder
+    // blocked before its first frame. The Y4M reader itself uses blocking I/O.
+    let (reader, writer) = std::io::pipe()?;
+    let mut child = Command::new(ffmpeg_bin)
+        .kill_on_drop(true)
         .args(["-nostdin", "-v", "error", "-threads", "2", "-i"])
         .arg(source)
         .args([
+            "-map",
+            "0:V:0",
+            "-fps_mode",
+            "passthrough",
             "-vf",
             "scale=640:-2,format=yuv420p",
             "-f",
@@ -239,28 +259,49 @@ fn detect_cuts_incremental(
             "-",
         ])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(writer)
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| {
             DomainError::MediaProbeFailed(format!("failed spawning y4m decoder ffmpeg: {err}"))
         })?;
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| DomainError::MediaProbeFailed("y4m ffmpeg stdout missing".into()))?;
+    let stderr_task = capture_stderr(&mut child)?;
+    let scan_cancel = cancel.clone();
+    let frames = tokio::task::spawn_blocking(move || analyze_frames(reader, &cut_tx, &scan_cancel));
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(DomainError::Cancelled),
+        result = async {
+            let analysis = frames.await.map_err(|err| {
+                DomainError::MediaProbeFailed(format!("scene detector failed: {err}"))
+            })?;
+            if analysis.is_err() {
+                let _ = child.start_kill();
+            }
+            let status = child.wait().await?;
+            let stderr = stderr_task.await.unwrap_or_default();
+            if !status.success() && (!stderr.trim().is_empty() || analysis.is_ok()) {
+                return Err(DomainError::MediaProbeFailed(format!(
+                    "scene decoder failed ({status}) {}", diagnostic(&stderr)
+                )));
+            }
+            analysis
+        } => result,
+    }
+}
 
+fn analyze_frames(
+    stdout: impl Read + 'static,
+    cut_tx: &mpsc::Sender<u64>,
+    cancel: &CancellationToken,
+) -> Result<(), DomainError> {
     let y4m_dec =
         y4m::decode(Box::new(BufReader::new(stdout)) as Box<dyn Read>).map_err(|err| {
-            let _ = child.kill();
-            let _ = child.wait();
             DomainError::MediaProbeFailed(format!("failed initializing y4m decoder: {err}"))
         })?;
 
     let mut decoder = Decoder::from_decoder_impl(DecoderImpl::Y4m(y4m_dec)).map_err(|err| {
-        let _ = child.kill();
-        let _ = child.wait();
         DomainError::MediaProbeFailed(format!("failed initializing av-decoders wrapper: {err}"))
     })?;
 
@@ -273,8 +314,6 @@ fn detect_cuts_incremental(
     };
 
     let mut detector = new_detector::<u8>(&mut decoder, opts).map_err(|err| {
-        let _ = child.kill();
-        let _ = child.wait();
         DomainError::MediaProbeFailed(format!("failed creating scene detector: {err}"))
     })?;
 
@@ -286,8 +325,6 @@ fn detect_cuts_incremental(
 
     loop {
         if cancel.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err(DomainError::Cancelled);
         }
 
@@ -302,8 +339,6 @@ fn detect_cuts_incremental(
                     eof = true;
                 },
                 Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
                     return Err(DomainError::MediaProbeFailed(format!(
                         "y4m frame read error: {err}"
                     )));
@@ -328,8 +363,6 @@ fn detect_cuts_incremental(
             if is_cut {
                 last_keyframe = analyze_index;
                 if cut_tx.blocking_send(analyze_index as u64).is_err() {
-                    let _ = child.kill();
-                    let _ = child.wait();
                     return Ok(());
                 }
             }
@@ -341,19 +374,6 @@ fn detect_cuts_incremental(
         analyze_index += 1;
     }
 
-    let status = child
-        .wait()
-        .map_err(|err| DomainError::Io(format!("failed waiting on y4m ffmpeg: {err}")))?;
-    if !status.success() && !cancel.is_cancelled() {
-        let mut stderr_buf = String::new();
-        if let Some(mut se) = child.stderr.take() {
-            let _ = se.read_to_string(&mut stderr_buf);
-        }
-        return Err(DomainError::MediaProbeFailed(format!(
-            "y4m decoder ffmpeg failed: {}",
-            stderr_buf.trim()
-        )));
-    }
     Ok(())
 }
 
@@ -379,7 +399,8 @@ pub async fn stage_chunk_slice(
 
     if plan.source_idr_pts_us > 0 {
         let seek_us = (plan.source_idr_pts_us - 50_000).max(0);
-        cmd.arg("-ss").arg(format_us_as_seconds(seek_us));
+        cmd.args(["-seek_timestamp", "1", "-ss"])
+            .arg(format_us_as_seconds(seek_us));
     }
 
     cmd.arg("-copyts").arg("-i").arg(source);
@@ -388,6 +409,14 @@ pub async fn stage_chunk_slice(
     // truncated before worker-side exact `-frames:v` trimming.
     let end_us = plan.trim_end_pts_us.saturating_add(500_000);
     cmd.args([
+        "-map",
+        "0:V:0",
+        "-map_metadata",
+        "-1",
+        "-map_metadata:s",
+        "-1",
+        "-map_chapters",
+        "-1",
         "-to",
         &format_us_as_seconds(end_us),
         "-avoid_negative_ts",
@@ -478,6 +507,7 @@ mod tests {
                 has_audio: false,
                 has_subtitles: false,
                 has_attachments: false,
+                remux: ferris_swarm_domain::chunk::RemuxMetadata::default(),
             },
             keyframes: vec![KeyframeEntry {
                 frame_index: 0,

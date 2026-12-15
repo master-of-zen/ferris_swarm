@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use ferris_swarm_domain::chunk::validate_verified_chunk;
+use ferris_swarm_domain::chunk::{CoverArt, RemuxMetadata, validate_verified_chunk};
 use ferris_swarm_domain::{
     ChunkPlan, Codec, ColorMetadata, DomainError, EncodeSpec, FpsMode, SourceMetadata, StaticHdr10,
     VerifiedChunkInfo,
@@ -15,6 +15,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
+use crate::ffmpeg_cmd::{capture_stderr, diagnostic};
 use crate::{InputBoundsConfig, MediaTools};
 
 /// Single random-access keyframe entry in a source video index.
@@ -99,10 +100,24 @@ struct FfprobeJson {
 #[derive(Debug, Deserialize)]
 struct FfprobeFormat {
     duration: Option<String>,
+    start_time: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Disposition {
+    attached_pic: u8,
+    timed_thumbnails: u8,
+    still_image: u8,
 }
 
 #[derive(Debug, Deserialize)]
 struct FfprobeStream {
+    index: Option<usize>,
+    #[serde(default)]
+    tags: BTreeMap<String, String>,
+    #[serde(default)]
+    disposition: Disposition,
     codec_type: Option<String>,
     codec_name: Option<String>,
     width: Option<u32>,
@@ -121,6 +136,35 @@ struct FfprobeStream {
     color_range: Option<String>,
     #[serde(default)]
     side_data_list: Vec<serde_json::Value>,
+}
+
+impl FfprobeStream {
+    fn tag(&self, name: &str) -> Option<String> {
+        self.tags
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    }
+
+    fn cover(&self) -> Option<CoverArt> {
+        if self.disposition.attached_pic == 0 {
+            return None;
+        }
+        let (extension, mime) = match self.codec_name.as_deref() {
+            Some("mjpeg") => ("jpg", "image/jpeg"),
+            Some("png") => ("png", "image/png"),
+            Some("webp") => ("webp", "image/webp"),
+            Some("bmp") => ("bmp", "image/bmp"),
+            _ => ("bin", "application/octet-stream"),
+        };
+        Some(CoverArt {
+            stream_index: self.index?,
+            filename: self
+                .tag("filename")
+                .unwrap_or_else(|| format!("cover.{extension}")),
+            mime_type: self.tag("mimetype").unwrap_or_else(|| mime.to_owned()),
+        })
+    }
 }
 
 /// Parses a rational string like `"24000/1001"` into `(num, den)`.
@@ -256,7 +300,7 @@ fn extract_hdr10(side_data: &[serde_json::Value]) -> Option<StaticHdr10> {
     found.then_some(hdr)
 }
 
-/// Probes source metadata and streams `v:0` packet info in compact CSV mode into a [`SourceIndex`].
+/// Probes the first non-cover video stream (`V:0`) and indexes its packets in display order.
 pub async fn index_source(tools: &MediaTools, source: &Path) -> Result<SourceIndex, DomainError> {
     tools.ensure_available()?;
 
@@ -281,7 +325,7 @@ pub async fn index_source(tools: &MediaTools, source: &Path) -> Result<SourceInd
         return Err(DomainError::MediaProbeFailed(format!(
             "ffprobe failed on {}: {}",
             source.display(),
-            stderr.trim()
+            diagnostic(&stderr)
         )));
     }
 
@@ -289,20 +333,40 @@ pub async fn index_source(tools: &MediaTools, source: &Path) -> Result<SourceInd
         DomainError::MediaProbeFailed(format!("invalid ffprobe JSON output: {err}"))
     })?;
 
-    let video_stream = parsed
-        .streams
-        .iter()
-        .find(|s| s.codec_type.as_deref() == Some("video"))
-        .ok_or_else(|| DomainError::MediaProbeFailed("source contains no video stream".into()))?;
+    let mut videos = parsed.streams.iter().filter(|s| {
+        s.codec_type.as_deref() == Some("video")
+            && s.disposition.attached_pic == 0
+            && s.disposition.timed_thumbnails == 0
+            && s.disposition.still_image == 0
+    });
+    let video_stream = videos.next().ok_or_else(|| {
+        DomainError::MediaProbeFailed("source contains no video stream to encode".into())
+    })?;
+    let video_tracks = 1 + videos.count();
 
-    let width = video_stream
+    let mut width = video_stream
         .width
         .ok_or_else(|| DomainError::MediaProbeFailed("video stream missing width".into()))?;
-    let height = video_stream
+    let mut height = video_stream
         .height
         .ok_or_else(|| DomainError::MediaProbeFailed("video stream missing height".into()))?;
-    let sar =
+    let mut sar =
         clean_opt(video_stream.sample_aspect_ratio.clone()).unwrap_or_else(|| "1:1".to_string());
+    // FFmpeg applies the display matrix before our filter chain. Phone videos often
+    // store landscape pixels with a quarter turn, so verify the displayed dimensions.
+    if video_stream.side_data_list.iter().any(|data| {
+        data.get("rotation")
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|angle| angle.rem_euclid(180) == 90)
+    }) {
+        std::mem::swap(&mut width, &mut height);
+        if let Some((w, h)) = sar.split_once(':')
+            && w != "0"
+            && h != "0"
+        {
+            sar = format!("{h}:{w}");
+        }
+    }
     let pixel_format =
         clean_opt(video_stream.pix_fmt.clone()).unwrap_or_else(|| "yuv420p".to_string());
 
@@ -323,10 +387,24 @@ pub async fn index_source(tools: &MediaTools, source: &Path) -> Result<SourceInd
         .streams
         .iter()
         .any(|s| s.codec_type.as_deref() == Some("subtitle"));
-    let has_attachments = parsed
+    let attachment_count = parsed
         .streams
         .iter()
-        .any(|s| s.codec_type.as_deref() == Some("attachment"));
+        .filter(|s| s.codec_type.as_deref() == Some("attachment"))
+        .count();
+    let mov_text_subtitles = parsed
+        .streams
+        .iter()
+        .filter(|s| s.codec_type.as_deref() == Some("subtitle"))
+        .enumerate()
+        .filter(|(_, s)| s.codec_name.as_deref() == Some("mov_text"))
+        .map(|(ordinal, _)| ordinal)
+        .collect();
+    let covers: Vec<_> = parsed
+        .streams
+        .iter()
+        .filter_map(FfprobeStream::cover)
+        .collect();
 
     let color = ColorMetadata {
         primaries: clean_opt(video_stream.color_primaries.clone()),
@@ -356,7 +434,7 @@ pub async fn index_source(tools: &MediaTools, source: &Path) -> Result<SourceInd
             "-v",
             "error",
             "-select_streams",
-            "v:0",
+            "V:0",
             "-show_packets",
             "-show_entries",
             "packet=pts_time,dts_time,size,flags",
@@ -373,6 +451,7 @@ pub async fn index_source(tools: &MediaTools, source: &Path) -> Result<SourceInd
             DomainError::MediaProbeFailed(format!("failed to spawn packet ffprobe: {err}"))
         })?;
 
+    let stderr_task = capture_stderr(&mut pkt_child)?;
     let stdout = pkt_child
         .stdout
         .take()
@@ -409,10 +488,12 @@ pub async fn index_source(tools: &MediaTools, source: &Path) -> Result<SourceInd
     let status = pkt_child.wait().await.map_err(|err| {
         DomainError::MediaProbeFailed(format!("failed waiting on ffprobe packets: {err}"))
     })?;
+    let stderr = stderr_task.await.unwrap_or_default();
     if !status.success() {
-        return Err(DomainError::MediaProbeFailed(
-            "ffprobe packet scan exited with non-zero status".into(),
-        ));
+        return Err(DomainError::MediaProbeFailed(format!(
+            "ffprobe packet scan failed ({status}) {}",
+            diagnostic(&stderr)
+        )));
     }
 
     if decode_packets.is_empty() {
@@ -471,6 +552,13 @@ pub async fn index_source(tools: &MediaTools, source: &Path) -> Result<SourceInd
     let fps_mode = detect_fps_mode(r_fps, avg_fps, &frame_pts_us);
 
     let total_frames = frame_pts_us.len() as u64;
+    let start_us = parsed
+        .format
+        .as_ref()
+        .and_then(|f| f.start_time.as_deref())
+        .and_then(parse_seconds_to_us)
+        .unwrap_or(frame_pts_us[0]);
+    let video_offset_us = frame_pts_us[0].saturating_sub(start_us);
     let duration_us = if format_duration_us > 0 {
         format_duration_us
     } else if frame_pts_us.len() >= 2 {
@@ -492,7 +580,17 @@ pub async fn index_source(tools: &MediaTools, source: &Path) -> Result<SourceInd
             color,
             has_audio,
             has_subtitles,
-            has_attachments,
+            has_attachments: attachment_count > 0 || !covers.is_empty(),
+            remux: RemuxMetadata {
+                video_tracks,
+                video_offset_us,
+                video_title: video_stream.tag("title"),
+                video_language: video_stream.tag("language"),
+                mov_text_subtitles,
+                attachment_count,
+                covers,
+                ..RemuxMetadata::default()
+            },
         },
         keyframes,
         frame_pts_us,
@@ -513,28 +611,19 @@ fn detect_fps_mode(
         }
     }
 
-    if frame_pts_us.len() >= 4 {
-        let mut deltas: Vec<i64> = frame_pts_us
-            .windows(2)
-            .map(|w| w[1] - w[0])
-            .filter(|&d| d > 0)
-            .collect();
-        if !deltas.is_empty() {
-            deltas.sort_unstable();
-            let median = deltas[deltas.len() / 2];
-            // Matroska 1ms quantization shifts CFR frame deltas by up to ±1ms (e.g. 41ms/42ms for
-            // 23.976fps). Flag VFR only when >5% of frames deviate by more than 2.5ms from median.
-            let outliers = deltas
-                .iter()
-                .filter(|&&d| (d - median).abs() > 2_500)
-                .count();
-            if outliers * 20 > deltas.len() {
-                return FpsMode::VfrPassthrough;
-            }
+    let Some((num, den)) = r_fps.or(avg_fps) else {
+        return FpsMode::VfrPassthrough;
+    };
+    // Even a single pause in a long recording matters. Compare presentation
+    // times to the nominal clock, allowing for millisecond container rounding.
+    if let Some(&first) = frame_pts_us.first() {
+        let step = 1_000_000.0 * f64::from(den) / f64::from(num);
+        if frame_pts_us.iter().enumerate().any(|(frame, &pts)| {
+            (pts.saturating_sub(first) as f64 - frame as f64 * step).abs() > 2_500.0
+        }) {
+            return FpsMode::VfrPassthrough;
         }
     }
-
-    let (num, den) = r_fps.or(avg_fps).unwrap_or((30, 1));
     FpsMode::Cfr { num, den }
 }
 
@@ -761,8 +850,17 @@ pub async fn probe_encoder_versions(
     tools: &MediaTools,
     ffmpeg_version: &str,
 ) -> BTreeMap<Codec, String> {
+    probe_encoder_versions_for(tools, ffmpeg_version, &Codec::ALL).await
+}
+
+/// Limit one-shot local probes to the encoder the job actually needs.
+pub async fn probe_encoder_versions_for(
+    tools: &MediaTools,
+    ffmpeg_version: &str,
+    codecs: &[Codec],
+) -> BTreeMap<Codec, String> {
     let mut versions = BTreeMap::new();
-    for codec in Codec::ALL {
+    for &codec in codecs {
         let mut cmd = Command::new(&tools.ffmpeg_bin);
         cmd.kill_on_drop(true);
         cmd.args([
@@ -786,6 +884,11 @@ pub async fn probe_encoder_versions(
             cmd.args(["-preset", "12"]);
         } else {
             cmd.args(["-preset", "ultrafast"]);
+            if codec == Codec::X264 {
+                // libx264 logs the core and revision while generating the
+                // global header. The null muxer does not request it itself.
+                cmd.args(["-flags", "+global_header"]);
+            }
         }
         cmd.args(["-f", "null", "-"]).stdin(Stdio::null());
 
@@ -818,9 +921,15 @@ fn parse_encoder_banner(codec: Codec, stderr: &str) -> Option<String> {
                 }
             },
             Codec::X264 => {
-                if let Some(idx) = trimmed.find("x264 - core ") {
-                    let rest = &trimmed[idx + "x264 - core ".len()..];
-                    return rest.split_whitespace().next().map(|v| format!("core-{v}"));
+                // FFmpeg builds print either "264 - core" or "x264 - core".
+                if let Some((_, rest)) = trimmed.split_once("264 - core ") {
+                    let mut parts = rest.split_whitespace();
+                    let core = parts.next()?.parse::<u32>().ok()?;
+                    let revision = parts.next().filter(|r| r.starts_with('r'));
+                    return Some(match revision {
+                        Some(rev) => format!("core-{core}-{rev}"),
+                        None => format!("core-{core}"),
+                    });
                 }
             },
             Codec::AomAv1 => {
@@ -846,6 +955,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn x264_banner_distinguishes_revisions_of_the_same_core() {
+        for (line, version) in [
+            (
+                "[libx264 @ 0x0] 264 - core 165 r3222 b35605a - H.264",
+                "core-165-r3222",
+            ),
+            ("x264 - core 165 r3221 - H.264", "core-165-r3221"),
+            ("x264 - core 164 - H.264", "core-164"),
+        ] {
+            assert_eq!(
+                parse_encoder_banner(Codec::X264, line).as_deref(),
+                Some(version)
+            );
+        }
+    }
+
+    #[test]
     fn detect_fps_mode_tolerates_matroska_1ms_quantization() {
         // 23.976 fps quantized to 1ms alternates 41ms / 42ms.
         let mut pts = Vec::new();
@@ -859,6 +985,17 @@ mod tests {
                 num: 24000,
                 den: 1001
             }
+        );
+    }
+
+    #[test]
+    fn detect_fps_mode_preserves_a_single_pause_in_a_recording() {
+        let pts: Vec<_> = (0..250)
+            .map(|i| 1_500_000 + i * 40_000 + if i > 100 { 250_000 } else { 0 })
+            .collect();
+        assert_eq!(
+            detect_fps_mode(Some((25, 1)), Some((25, 1)), &pts),
+            FpsMode::VfrPassthrough
         );
     }
 
@@ -891,6 +1028,7 @@ mod tests {
                 has_audio: false,
                 has_subtitles: false,
                 has_attachments: false,
+                remux: RemuxMetadata::default(),
             },
             keyframes: vec![
                 KeyframeEntry {

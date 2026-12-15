@@ -7,6 +7,7 @@ pub mod remux;
 pub mod splitter;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ferris_swarm_domain::traits::{BoxFuture, ChunkPlanCallback, MediaPipeline, SplitOptions};
 use ferris_swarm_domain::{ChunkPlan, DomainError, EncodeSpec, SourceMetadata, VerifiedChunkInfo};
@@ -33,13 +34,13 @@ impl MediaTools {
     pub fn ensure_available(&self) -> Result<(), DomainError> {
         if !self.ffmpeg_bin.is_file() && which::which(&self.ffmpeg_bin).is_err() {
             return Err(DomainError::MediaProbeFailed(format!(
-                "ffmpeg binary not found: {}",
+                "could not find {}. Install FFmpeg and put ffmpeg and ffprobe on PATH.",
                 self.ffmpeg_bin.display()
             )));
         }
         if !self.ffprobe_bin.is_file() && which::which(&self.ffprobe_bin).is_err() {
             return Err(DomainError::MediaProbeFailed(format!(
-                "ffprobe binary not found: {}",
+                "could not find {}. Install FFmpeg with ffprobe and put both tools on PATH.",
                 self.ffprobe_bin.display()
             )));
         }
@@ -75,12 +76,34 @@ impl Default for InputBoundsConfig {
 #[derive(Debug, Clone, Default)]
 pub struct FfmpegMediaPipeline {
     pub tools: MediaTools,
+    prepared: Option<(PathBuf, Arc<probe::SourceIndex>)>,
+    output_policy: remux::OutputPolicy,
 }
 
 impl FfmpegMediaPipeline {
     /// Creates a pipeline using explicit FFmpeg/ffprobe binary paths.
     pub fn new(tools: MediaTools) -> Self {
-        Self { tools }
+        Self {
+            tools,
+            ..Self::default()
+        }
+    }
+
+    /// Prepare one job, reusing its packet index for scene detection instead
+    /// of reading the whole source a second time before dispatch.
+    pub async fn prepare(
+        mut self,
+        source: &Path,
+        policy: remux::OutputPolicy,
+    ) -> Result<(Self, SourceMetadata), DomainError> {
+        let stamp = ferris_swarm_domain::chunk::FileStamp::read(source)?;
+        let mut index = probe::index_source(&self.tools, source).await?;
+        index.metadata.remux.source_stamp = Some(stamp);
+        index.metadata.check_source(source)?;
+        let metadata = index.metadata.clone();
+        self.prepared = Some((source.to_owned(), Arc::new(index)));
+        self.output_policy = policy;
+        Ok((self, metadata))
     }
 }
 
@@ -103,6 +126,19 @@ impl MediaPipeline for FfmpegMediaPipeline {
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<u32, DomainError>> {
         Box::pin(async move {
+            if let Some((path, index)) = &self.prepared
+                && path == source
+            {
+                return splitter::split_indexed(
+                    &self.tools,
+                    source,
+                    index,
+                    options,
+                    on_chunk,
+                    cancel,
+                )
+                .await;
+            }
             splitter::run_incremental_split(&self.tools, source, options, on_chunk, cancel).await
         })
     }
@@ -140,12 +176,13 @@ impl MediaPipeline for FfmpegMediaPipeline {
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<(), DomainError>> {
         Box::pin(async move {
-            remux::remux_chunks(
+            remux::remux_with_policy(
                 &self.tools,
                 source,
                 chunks,
                 source_meta,
                 output_path,
+                self.output_policy,
                 cancel,
             )
             .await

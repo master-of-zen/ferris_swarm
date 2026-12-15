@@ -1,132 +1,41 @@
-# mDNS Implementation for Ferris Swarm
+# Finding workers on a LAN
 
-## Overview
+Ferris Swarm clients discover workers directly. The current workspace uses one `ferris-swarm` binary on both computers. The former constellation server and its registration API are retired.
 
-The Ferris Swarm project now includes real mDNS (Multicast DNS) service discovery functionality, replacing the previous placeholder implementation. This allows constellation servers to automatically advertise their services on the local network, and nodes/clients to discover them without manual configuration.
+## Pair a second computer
 
-## Features Implemented
+1. Run `ferris-swarm worker` in a private terminal on the computer that will encode video. Keep its pairing information private.
+2. Run `ferris-swarm workers` on the client. A worker that has announced itself can appear as **unpaired**.
+3. Run `ferris-swarm pair` and paste the worker's pairing information into the hidden prompt. If the advertised address is unreachable, use `pair --endpoint https://host:8443` with the reachable host.
+4. Check `ferris-swarm workers --codec x264 --local off`. Choose a codec installed on the worker. A ready worker shows its encoder build, available slots and thread budget.
+5. Run `ferris-swarm encode input.mp4 output.mkv --codec x264 --local off --dry-run`. Remove `--dry-run` to encode.
 
-### 1. **mDNS Service Advertisement** (Constellation)
-- Constellation servers automatically advertise themselves on the local network
-- Service type: `_ferris-swarm._tcp.local`
-- Includes TXT records with version and service information
-- Enabled by default, can be disabled with `--no-mdns` flag
+See the [worker setup guide](README.md#add-a-worker) for selection policies, manual endpoints and credentials.
 
-### 2. **mDNS Service Discovery** (Nodes & Clients)
-- Nodes automatically discover constellation services during auto-registration
-- Fallback to manual configuration if mDNS discovery fails
-- Timeout-based discovery with configurable duration
-- Health check verification of discovered services
+## What discovery changes
 
-### 3. **Network Resilience**
-- Graceful fallback to common local addresses (localhost, etc.)
-- Local network scanning for constellation services
-- HTTP health check verification before using discovered services
-- Timeout handling for network operations
+Workers advertise the service `_ferris-swarm._tcp.local.` with a worker ID, protocol version and available codecs. No pairing credential is advertised. Clients browse for up to 1.5 seconds and then check actual capacity and encoder compatibility with the worker.
 
-## Usage
-
-### Constellation Server
-```bash
-# Start with mDNS advertisement (default)
-cargo run --bin ferris_swarm_constellation start --bind 0.0.0.0:3030
-
-# Disable mDNS advertisement
-cargo run --bin ferris_swarm_constellation start --bind 0.0.0.0:3030 --no-mdns
-```
-
-### Node Auto-Registration
-```bash
-# Auto-register with mDNS discovery (default)
-cargo run --bin node -- --address 0.0.0.0:8080
-
-# Manual constellation URL (bypasses mDNS)
-cargo run --bin node -- --address 0.0.0.0:8080 --constellation-url http://192.168.1.100:3030
-```
-
-### Testing mDNS Functionality
-```bash
-# Run the mDNS test script
-./test_mdns.sh
-```
-
-## Architecture
-
-### Service Discovery Flow
-1. **Advertisement**: Constellation starts and broadcasts mDNS service announcement
-2. **Discovery**: Nodes query for `_ferris-swarm._tcp.local` services
-3. **Resolution**: Parse mDNS responses to extract IP address and port
-4. **Verification**: HTTP health check to confirm constellation availability
-5. **Registration**: Node registers with discovered constellation
-
-### Network Protocol
-- **Service Type**: `_ferris-swarm._tcp.local`
-- **Port**: Configurable (default: 3030 for constellation, 8080+ for nodes)
-- **Records**:
-  - A records: IP address mapping
-  - SRV records: Service port and target
-  - TXT records: Service metadata (version, type)
-
-## Configuration
-
-### mDNS Settings
-- **Discovery Timeout**: 5 seconds (main discovery)
-- **Query Timeout**: 3 seconds (mDNS query)
-- **Health Check Timeout**: 500ms per service
-- **Advertisement Interval**: 30 seconds
-
-### Fallback Discovery
-If mDNS fails, the system tries:
-1. `localhost:3030`
-2. `constellation:3030` (Docker/hostname resolution)
-3. Local network scan: `192.168.x.{1,10,100,101,200}:3030`
-
-## Benefits
-
-1. **Zero Configuration**: Nodes automatically find constellation services
-2. **Network Flexibility**: Works across different network topologies
-3. **Development Friendly**: No manual IP configuration needed
-4. **Production Ready**: Graceful fallback when mDNS is unavailable
-5. **Docker Compatible**: Works in containerized environments
-
-## Implementation Details
-
-### Dependencies
-- `mdns = "3.0.0"`: Core mDNS functionality
-- `futures`: Stream processing for mDNS responses
-- `if-addrs`: Network interface discovery
-- `reqwest`: HTTP health checks
-
-### Key Components
-- `DiscoveryService`: Main service discovery interface
-- `ConstellationInfo`: Service information structure
-- `parse_mdns_response()`: mDNS response parser
-- `advertise_constellation()`: Service advertisement
-- `discover_constellation()`: Service discovery
+- An unknown announcement can appear in diagnostics. The client sends video only to configured or paired workers.
+- A pinned pairing can use a newly advertised address or port for the current run. Its saved certificate fingerprint and credentials stay in effect. The saved endpoint on disk stays unchanged.
+- Static entries keep their configured endpoints. Explicit `--peer` selections skip discovery.
+- `--no-mdns` disables discovery or advertising for that command. Configured workers are still usable. `--local only` skips remote workers entirely.
 
 ## Troubleshooting
 
-### Common Issues
-1. **mDNS Not Working**: Check firewall settings for multicast traffic
-2. **Network Isolation**: Use manual constellation URL in isolated networks
-3. **Multiple Constellations**: First discovered service is used
-4. **Docker Networks**: Ensure proper network configuration for multicast
+| Observation | Next check |
+| --- | --- |
+| No LAN listing | Check both machines are on the same multicast-capable network, and that discovery is enabled on each. Use a reachable endpoint directly on routed networks. |
+| Worker appears as unpaired | Run `pair` on the client. Check the saved ID with `workers --saved`. |
+| Worker is found only with discovery enabled | Check the saved host and port. Pair again to save the current endpoint for use without discovery. |
+| Worker is busy | Check the free slots reported by `workers`. Running encodes retry when capacity becomes available. |
+| Worker is excluded | Compare the requested codec, pixel format and encoder builds. A resumed job also requires its saved compatibility fingerprint. |
+| Old pairing is no longer wanted | Use `unpair WORKER_ID` to forget it on this client. The worker's own credentials remain valid. |
 
-### Debug Logging
-Enable verbose logging to debug mDNS issues:
-```bash
-RUST_LOG=debug cargo run --bin node
-```
+## Test without a second computer
 
-### Testing Local Network
-```bash
-# Test mDNS discovery without starting full services
-cargo test --package ferris-swarm-discovery test_get_local_ip
-```
+On Linux, run `./test_mdns.sh` from the checkout. `./test_discovery.sh` runs the same test. It needs Bash, the [build prerequisites](README.md#try-it-on-this-computer), libx264, Python 3, iproute2 and util-linux with unprivileged user and network namespaces enabled.
 
-## Future Enhancements
-- Service priority and weight support
-- Multiple constellation load balancing
-- IPv6 support
-- Service health monitoring
-- Custom service metadata
+The test builds the release binary, creates two isolated network namespaces and joins them with a virtual Ethernet pair. It checks discovery before pairing, a remote encode in automatic mode, a worker port change with and without discovery, and unpairing. All video, logs and pairing data live in a temporary directory. The virtual link is separate from the host LAN.
+
+The implementation is in [discovery.rs](crates/transport/src/discovery.rs). The [CLI worker selection code](crates/cli/src/commands/workers.rs) decides when to use it.
