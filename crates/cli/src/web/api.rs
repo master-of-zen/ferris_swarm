@@ -33,6 +33,10 @@ fn script(source: &'static str) -> MethodRouter<App> {
     })
 }
 
+fn font(bytes: &'static [u8]) -> MethodRouter<App> {
+    get(move || async move { ([(header::CONTENT_TYPE, "font/woff2")], bytes) })
+}
+
 pub fn router(app: &App) -> Router {
     let api = Router::new()
         .route("/state", get(snapshot))
@@ -66,6 +70,22 @@ pub fn router(app: &App) -> Router {
         .route(
             "/app.svg",
             get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml")], ICON) }),
+        )
+        .route(
+            "/fonts/regular.woff2",
+            font(include_bytes!("fonts/regular.woff2")),
+        )
+        .route(
+            "/fonts/medium.woff2",
+            font(include_bytes!("fonts/medium.woff2")),
+        )
+        .route(
+            "/fonts/bold.woff2",
+            font(include_bytes!("fonts/bold.woff2")),
+        )
+        .route(
+            "/fonts/OFL.txt",
+            get(|| async { include_str!("fonts/OFL.txt") }),
         )
         .nest("/api", api)
         .route("/download/{id}", post(files::download))
@@ -121,7 +141,7 @@ async fn boundary(State(app): State<App>, req: Request<Body>, next: Next) -> Res
     let policy = if download {
         "default-src 'none'; base-uri 'none'; frame-ancestors 'self'"
     } else {
-        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; media-src blob:; connect-src 'self'; base-uri 'none'; frame-src 'self'; frame-ancestors 'none'; form-action 'self'"
+        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' blob:; media-src blob:; connect-src 'self'; base-uri 'none'; frame-src 'self'; frame-ancestors 'none'; form-action 'self'"
     };
     headers.insert(
         header::CONTENT_SECURITY_POLICY,

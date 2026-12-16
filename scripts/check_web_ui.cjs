@@ -594,6 +594,22 @@ async function restartTest(source) {
   console.log('PASS stale edit blocked, hard stop, saved segments protected and reused, 384 decoded frames and matching AAC');
 }
 
+async function checkTypography(page) {
+  const {weights, fallback} = await page.evaluate(async () => {
+    await document.fonts.ready;
+    const family = 'Iosevka Charon Mono';
+    const weights = [...document.fonts]
+      .filter(face=>face.family.includes(family) && face.status==='loaded')
+      .map(face=>Number(face.weight)).sort();
+    const fallback = [...document.querySelectorAll('body,h1,.mono,button,input,select,textarea')]
+      .filter(el=>!getComputedStyle(el).fontFamily.split(',')[0].includes(family))
+      .map(el=>el.tagName);
+    return {weights, fallback};
+  });
+  assert.deepEqual(weights,[400,500,700],'Embedded dashboard fonts did not load');
+  assert.deepEqual(fallback,[],'Unexpected dashboard font family');
+}
+
 async function widths(page) {
   for (const [width, colorScheme] of [[1366,'light'],[768,'dark'],[390,'dark'],[320,'light']]) {
     await page.setViewportSize({width,height:820});
@@ -604,6 +620,7 @@ async function widths(page) {
     }
     await click(page,'Add videos');
     await dialog(page).locator('summary').click();
+    await checkTypography(page);
     await fits(page,width,'Add videos');
     await click(dialog(page),'Cancel');
     await click(page,'Workers');
