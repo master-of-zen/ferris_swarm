@@ -1,4 +1,4 @@
-use ferris_swarm_domain::DomainError;
+use ferris_swarm_domain::{DomainError, PairingTokenV1};
 use ferris_swarm_transport::{
     MdnsAdvertiser, ServerTimingConfig, WorkerHttpServer, WorkerIdentity,
     tls::resolve_lan_endpoint_hint,
@@ -14,7 +14,36 @@ use crate::{
     invalid,
 };
 
-pub async fn run(mut config: Config, args: Worker, cancel: CancellationToken) -> Result<()> {
+pub struct RunningWorker {
+    pub engine: Arc<WorkerEngine>,
+    pub pairing: PairingTokenV1,
+    pub endpoint: String,
+    pub handle: tokio::task::JoinHandle<()>,
+    pub cancel: CancellationToken,
+    _advertisement: Option<MdnsAdvertiser>,
+    _guard: tokio_util::sync::DropGuard,
+}
+
+pub async fn run(config: Config, args: Worker, cancel: CancellationToken) -> Result<()> {
+    let worker = start(config, args, cancel, None).await?;
+    let caps = worker.engine.capabilities();
+    eprintln!(
+        "Worker {} listening at {} with {} CPU slots. Keep the pairing URI private.",
+        caps.capabilities.worker_id, worker.endpoint, caps.capacity.total_slots
+    );
+    println!("{}", worker.pairing.encode_uri());
+    std::io::stdout().flush()?;
+    worker.handle.await.map_err(std::io::Error::other)?;
+    Err(DomainError::Cancelled)
+}
+
+pub async fn start(
+    mut config: Config,
+    args: Worker,
+    cancel: CancellationToken,
+    host: Option<&WorkerEngine>,
+) -> Result<RunningWorker> {
+    let guard = cancel.clone().drop_guard();
     let settings = &mut config.worker;
     if let Some(dir) = args.temp_dir {
         settings.temp_dir = dir;
@@ -42,8 +71,11 @@ pub async fn run(mut config: Config, args: Worker, cancel: CancellationToken) ->
     {
         return Err(invalid("invalid worker identity"));
     }
-    let engine =
-        Arc::new(WorkerEngine::initialize(settings.engine(identity.worker_id.clone())?).await?);
+    let mut engine = WorkerEngine::initialize(settings.engine(identity.worker_id.clone())?).await?;
+    if let Some(host) = host {
+        engine.share_host_capacity(host)?;
+    }
+    let engine = Arc::new(engine);
     let bind = args.bind.unwrap_or(settings.bind_address);
     let (server, handle) = WorkerHttpServer::bind_and_serve(
         bind,
@@ -62,7 +94,7 @@ pub async fn run(mut config: Config, args: Worker, cancel: CancellationToken) ->
     );
     super::pair::check_endpoint(&hint)?;
     let caps = engine.capabilities();
-    let _advertisement = if config.client.mdns {
+    let advertisement = if config.client.mdns {
         let codecs: Vec<_> = caps.capabilities.encoder_versions.keys().copied().collect();
         MdnsAdvertiser::start(&identity.worker_id, address.port(), &codecs)
             .map_err(|error| eprintln!("mDNS unavailable ({error})"))
@@ -70,12 +102,13 @@ pub async fn run(mut config: Config, args: Worker, cancel: CancellationToken) ->
     } else {
         None
     };
-    eprintln!(
-        "Worker {} listening at {hint} with {} CPU slots. Keep the pairing URI private.",
-        identity.worker_id, caps.capacity.total_slots
-    );
-    println!("{}", identity.pairing_token(Some(hint)).encode_uri());
-    std::io::stdout().flush()?;
-    handle.await.map_err(std::io::Error::other)?;
-    Err(DomainError::Cancelled)
+    Ok(RunningWorker {
+        pairing: identity.pairing_token(Some(hint.clone())),
+        endpoint: hint,
+        engine,
+        handle,
+        cancel,
+        _advertisement: advertisement,
+        _guard: guard,
+    })
 }

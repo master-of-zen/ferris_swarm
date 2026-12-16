@@ -8,7 +8,7 @@ use ferris_swarm_domain::{Codec, LocalMode, PixelFormat};
     name = "ferris-swarm",
     version,
     about = "Scene-based local and distributed video encoding",
-    after_help = "First local encode (requires ffmpeg and ffprobe on PATH)\n  ferris-swarm encode input.mp4 output.mkv --local only --dry-run\n  ferris-swarm encode input.mp4 output.mkv --local only\n\nTo add a computer, run 'ferris-swarm worker' on it, then 'ferris-swarm pair' here.\nRerun an interrupted encode with the same paths to reuse verified chunks."
+    after_help = "Open the browser dashboard\n  ferris-swarm web\n\nFirst local encode (requires ffmpeg and ffprobe on PATH)\n  ferris-swarm encode input.mp4 output.mkv --local only --dry-run\n  ferris-swarm encode input.mp4 output.mkv --local only\n\nTo add a computer, run 'ferris-swarm worker' on it, then 'ferris-swarm pair' here.\nRerun an interrupted encode with the same paths to reuse verified chunks."
 )]
 pub struct Cli {
     /// Use this TOML configuration instead of searching the current and user directories.
@@ -26,6 +26,18 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Open the local control panel for encoding videos and managing workers.
+    Web {
+        /// Loopback port. By default the operating system picks an available port.
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Prepare the private browser shortcut without opening it.
+        #[arg(long)]
+        no_open: bool,
+        /// Private directory for uploads, saved jobs and downloadable results.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
     /// Encode a video and remux its non-video streams into Matroska.
     #[command(
         after_help = "Examples\n  ferris-swarm encode movie.mp4 movie.mkv\n  ferris-swarm encode input.mkv smaller.mkv --codec svt-av1 --crf 30 --preset 7\n  ferris-swarm encode input.mkv fast.mkv --codec x264 --preset 0 --local only\n\nAn interrupted encode resumes automatically with the same paths and settings.\nUse --resume to keep saved settings when they differ, or --fresh to discard saved chunks."

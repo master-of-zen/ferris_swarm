@@ -5,7 +5,7 @@ use ferris_swarm_domain::{
     chunk::FileStamp,
 };
 use ferris_swarm_media::{FfmpegMediaPipeline, remux::OutputPolicy};
-use ferris_swarm_scheduler::{JobRunner, ManifestStore, ResumePolicy};
+use ferris_swarm_scheduler::{JobEventCallback, JobRunner, ManifestStore, ResumePolicy};
 use tokio_util::sync::CancellationToken;
 
 use crate::{Result, cli::Encode, config::Config, invalid, progress};
@@ -67,7 +67,7 @@ fn check_output_directory(output: &Path) -> Result<()> {
 
 // Check user-specified settings before running the full packet scan. Source-dependent
 // values are resolved and validated again once the input is indexed.
-fn requested_spec(cfg: &Config, args: &Encode) -> Result<EncodeSpec> {
+pub fn requested_spec(cfg: &Config, args: &Encode) -> Result<EncodeSpec> {
     let mut options = BTreeMap::new();
     for item in &args.options {
         let (key, value) = item
@@ -95,6 +95,30 @@ fn requested_spec(cfg: &Config, args: &Encode) -> Result<EncodeSpec> {
 }
 
 pub async fn run(cfg: &Config, args: Encode, cancel: CancellationToken) -> Result<()> {
+    let emit = progress::renderer(args.progress, args.dry_run);
+    let result = execute(cfg, args, cancel, emit, None).await;
+    if matches!(
+        result,
+        Err(DomainError::Cancelled
+            | DomainError::Transport(_)
+            | DomainError::EncodeFailed { .. }
+            | DomainError::StalledEncode { .. }
+            | DomainError::Io(_))
+    ) {
+        eprintln!(
+            "Rerun the same encode command to reuse verified chunks. Omit --fresh when resuming."
+        );
+    }
+    result
+}
+
+pub async fn execute(
+    cfg: &Config,
+    args: Encode,
+    cancel: CancellationToken,
+    emit: JobEventCallback,
+    session: Option<super::workers::Session<'_>>,
+) -> Result<()> {
     for path in [&args.input, &args.output, &cfg.client.work_dir] {
         if path.to_str().is_none() {
             return Err(invalid(format!(
@@ -154,7 +178,6 @@ pub async fn run(cfg: &Config, args: Encode, cancel: CancellationToken) -> Resul
         requested_spec(cfg, &args)?
     };
     check_output_directory(&args.output)?;
-    let emit = progress::renderer(args.progress, args.dry_run);
     emit(JobEvent::Preparing {
         input_path: args.input,
         output_path: args.output.clone(),
@@ -164,7 +187,7 @@ pub async fn run(cfg: &Config, args: Encode, cancel: CancellationToken) -> Resul
         result = async {
             tokio::try_join!(
                 FfmpegMediaPipeline::default().prepare(&input, policy),
-                super::workers::candidates(cfg, &args.pool, spec.codec, true),
+                super::workers::candidates(cfg, &args.pool, spec.codec, session.is_none(), session),
             )
         } => result?,
     };
@@ -223,20 +246,7 @@ pub async fn run(cfg: &Config, args: Encode, cancel: CancellationToken) -> Resul
         max_merged_frames: cfg.media.max_merged_frames,
         max_merged_bytes: cfg.media.max_merged_bytes,
     };
-    let result = runner
+    runner
         .run_with_metadata(job, emit, cancel, Some(metadata))
-        .await;
-    if matches!(
-        result,
-        Err(DomainError::Cancelled
-            | DomainError::Transport(_)
-            | DomainError::EncodeFailed { .. }
-            | DomainError::StalledEncode { .. }
-            | DomainError::Io(_))
-    ) {
-        eprintln!(
-            "Rerun the same encode command to reuse verified chunks. Omit --fresh when resuming."
-        );
-    }
-    result
+        .await
 }

@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferris_swarm_domain::{
-    BoxFuture, CapabilitiesResponse, ChunkExecutor, ChunkPayload, ChunkReceipt, Codec, DomainError,
-    EncodeChunkRequest, PROTOCOL_VERSION, PixelFormat, ProgressCallback, WorkerCapabilities,
+    BoxFuture, CapabilitiesResponse, CapacityHint, ChunkExecutor, ChunkPayload, ChunkReceipt,
+    Codec, DomainError, EncodeChunkRequest, PROTOCOL_VERSION, PixelFormat, ProgressCallback,
+    WorkerCapabilities,
 };
 use ferris_swarm_media::ffmpeg_cmd::{build_encode_argv, sanitize_argv};
 use ferris_swarm_media::probe::{
@@ -16,7 +17,7 @@ use ferris_swarm_media::probe::{
 };
 use ferris_swarm_media::splitter::hash_file_sha256;
 use ferris_swarm_media::{InputBoundsConfig, MediaTools};
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -109,7 +110,7 @@ impl Drop for AttemptGuard {
 /// Admitted remote encoding lease acquired before draining upload bytes.
 #[derive(Debug)]
 pub struct AdmittedRemoteLease {
-    permit: Option<OwnedSemaphorePermit>,
+    permit: Option<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)>,
     pub guard: AttemptGuard,
     pub input_path: PathBuf,
     pub output_path: PathBuf,
@@ -130,7 +131,8 @@ pub struct WorkerEngine {
     leases_root: PathBuf,
     _worker_lock: File,
     local_scratch: Option<tempfile::TempDir>,
-    pools: ResourcePools,
+    pools: Arc<ResourcePools>,
+    remote_limit: Option<(u32, Arc<Semaphore>)>,
     static_caps: WorkerCapabilities,
 }
 
@@ -232,7 +234,8 @@ impl WorkerEngine {
             leases_root,
             _worker_lock: lock_file,
             local_scratch: None,
-            pools,
+            pools: Arc::new(pools),
+            remote_limit: None,
             static_caps,
         })
     }
@@ -247,13 +250,43 @@ impl WorkerEngine {
         &self.leases_root
     }
 
+    /// Share this host's CPU and disk budget while limiting incoming client work
+    /// to the requested number of slots. Configure before serving requests.
+    pub fn share_host_capacity(&mut self, host: &Self) -> Result<(), DomainError> {
+        let total = host.pools.pool_capacity().total_slots;
+        let slots = self.config.cpu_slots.unwrap_or(total);
+        if !(1..=total).contains(&slots) {
+            return Err(DomainError::InvalidInput(format!(
+                "Choose between 1 and {total} shared CPU slots, or change this computer's CPU limit first."
+            )));
+        }
+        self.pools = host.pools.clone();
+        self.remote_limit = Some((slots, Arc::new(Semaphore::new(slots as usize))));
+        Ok(())
+    }
+
+    fn capacity(&self) -> CapacityHint {
+        let mut capacity = self.pools.capacity_hint();
+        if let Some((limit, slots)) = &self.remote_limit {
+            capacity.total_slots = *limit;
+            capacity.free_slots = capacity.free_slots.min(slots.available_permits() as u32);
+            if capacity.free_slots == 0 {
+                capacity.estimated_wait_ms = capacity.estimated_wait_ms.max(250);
+            }
+        }
+        capacity
+    }
+
     /// Returns static capabilities paired with live [`ferris_swarm_domain::CapacityHint`].
     pub fn capabilities(&self) -> CapabilitiesResponse {
         let mut caps = self.static_caps.clone();
-        caps.cpu_pool = self.pools.pool_capacity();
+        let capacity = self.capacity();
+        caps.cpu_pool.total_slots = capacity.total_slots;
+        caps.cpu_pool.free_slots = capacity.free_slots;
+        caps.cpu_pool.threads_per_slot = self.pools.threads_per_slot();
         CapabilitiesResponse {
             capabilities: caps,
-            capacity: self.pools.capacity_hint(),
+            capacity,
         }
     }
 
@@ -284,10 +317,16 @@ impl WorkerEngine {
             reserve_bytes,
             self.config.min_free_disk_bytes,
         )?;
+        let shared = self
+            .remote_limit
+            .as_ref()
+            .map(|(_, slots)| slots.clone().try_acquire_owned())
+            .transpose()
+            .map_err(|_| DomainError::WorkerSaturated(self.capacity()))?;
         let permit = self
             .pools
             .try_acquire_cpu_slot()
-            .map_err(DomainError::WorkerSaturated)?;
+            .map_err(|_| DomainError::WorkerSaturated(self.capacity()))?;
 
         let dir = self.leases_root.join(attempt_id.to_string());
         std::fs::create_dir_all(&dir).map_err(|err| {
@@ -300,7 +339,7 @@ impl WorkerEngine {
         let output_path = dir.join("out.mkv");
 
         Ok(AdmittedRemoteLease {
-            permit: Some(permit),
+            permit: Some((permit, shared)),
             guard: AttemptGuard::new(dir, Some(disk_guard)),
             input_path,
             output_path,

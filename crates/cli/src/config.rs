@@ -24,7 +24,7 @@ fn cache() -> PathBuf {
         .join("ferris-swarm")
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub client: Client,
@@ -33,7 +33,7 @@ pub struct Config {
     pub logging: Logging,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Client {
     pub local_mode: LocalMode,
@@ -55,14 +55,14 @@ impl Default for Client {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged)]
 pub enum Slots {
     Count(u32),
     Mode(String),
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Worker {
     pub bind_address: SocketAddr,
@@ -114,7 +114,7 @@ impl Worker {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Media {
     pub codec: Codec,
@@ -142,7 +142,7 @@ impl Default for Media {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Logging {
     pub dir: PathBuf,

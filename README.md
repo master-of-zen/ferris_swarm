@@ -2,11 +2,37 @@
 
 Ferris Swarm splits video at scene boundaries, encodes the scenes on compatible CPUs, verifies the chunks, then remuxes the video with the original audio, subtitles and attachments into Matroska. The same binary runs locally, manages remote jobs and serves as a worker.
 
-[User walkthrough and known limits](docs/user-walkthrough.md) · [Worker discovery](MDNS_IMPLEMENTATION.md) · [Offline prototype](#web-ui-prototype)
+[Use the dashboard](#browser-dashboard) · [Worker discovery](MDNS_IMPLEMENTATION.md) · [User walkthrough and known limits](docs/user-walkthrough.md)
+
+## Browser dashboard
+
+Open **Ferris Swarm** in your applications menu. The app starts a private local server and opens your browser. Launch it again to reconnect to the same queue.
+
+1. Drop videos onto **Queue** or select **Add videos**. Choose a codec, quality and speed preset. The default **This computer only** keeps video on this machine.
+2. Select **Start encoding** to begin immediately, or **Add to queue** to save the settings and start later. Use **Concurrent jobs** to choose how many videos can run together. All local jobs share the local CPU pool.
+3. Select a filename to see verified frames, active segments, speed, estimated time left and worker assignments. The browser tab title tracks progress in the background. **Matrix** breaks down work by computer. **Timing** shows the latest 100 segment receipts for a video. **Events** shows progress, interruptions and retries.
+4. Use **Pause** or **Cancel job** to stop an encode. **Resume** and **Retry** check saved segments before continuing. Edit settings to choose another worker. Select **Start over** if changing settings requires discarding existing work.
+5. In **Finished**, select **Download** to save the MKV using your browser. **Remove job** deletes the managed job files, including its stored output. Your original file and downloaded copies stay in place.
+
+Finish uploading before closing the tab. Encodes continue in the background. The power button quits the dashboard, pauses active jobs and stops any worker started there. Reopen the app and resume when ready.
+
+To distribute work, [connect a worker in the browser](MDNS_IMPLEMENTATION.md#connect-from-the-dashboard). The **Workers** view probes saved workers and, when enabled, looks for LAN announcements. Only paired or statically configured workers can receive segments. You can restrict a job to specific workers in the **Encode on** menu.
+
+Use **Workers → Set CPU limit** to control the total number of segments this computer can encode at once. Pause active jobs and stop sharing first. A shared worker uses a subset of the same CPU slots. For example, a four-slot computer offering two slots to other machines can still run four local segments when no incoming work is using them.
+
+### Where files go
+
+The file picker streams each source to a separate private job folder on the same computer. Allow space for that copy, intermediate segments and the output. A successful job releases its upload and segment cache. Pending, paused, canceled and failed jobs retain their inputs for recovery. The browser library is separate from CLI jobs. On Linux it defaults to `~/.local/share/ferris-swarm/web/` and honors `XDG_DATA_HOME`.
+
+The dashboard listens on IPv4 loopback and uses a new private key per launch. Keep the generated `open.html` shortcut private. Use the application launcher to reopen a tab. A bookmark without that session cannot grant access. Starting a network worker is a separate, explicit action.
 
 ## Try it on this computer
 
 Install Rust 1.95 or newer, a C compiler and CMake. Put `ffmpeg` and `ffprobe` on your PATH. Check `ffmpeg -encoders` for `libsvtav1` (default), `libaom-av1`, `libx264` or `libx265`.
+
+For a one-time Linux installation from source, run `python3 scripts/install_desktop.py`. It builds the release binary and installs a per-user launcher, icon and executable. Re-run it after rebuilding from a newer checkout. For an existing binary, use `python3 scripts/install_desktop.py --binary target/release/ferris-swarm`. The desktop launcher needs `xdg-open` and a browser. No JavaScript build or Node.js runtime is needed.
+
+On other desktops, start the same interface with `ferris-swarm web` after building the binary. Use `web --data-dir PATH` to choose another private storage directory, `--port N` to choose a loopback port or `--no-open` to create the private shortcut without launching a browser. Use `--no-mdns` to disable discovery. The old standalone demo is archived in tag `0.3.0`. The live dashboard is embedded in the binary.
 
 For a first run without personal media, run `./demo_zero_config.sh` from this checkout in Bash. It builds the binary, creates a three-second test video, encodes it locally, checks all 72 frames and compares the audio byte for byte. It removes its temporary files on exit. Use `./demo_zero_config.sh x264` if you have libx264 instead of SVT-AV1.
 
@@ -52,17 +78,9 @@ Repeat `--codec-option KEY=VALUE` for additional settings. Examples include `fil
 
 Use `--progress plain` for line output or `--progress json` for one JSON event per line on stdout. Diagnostics go to stderr. A preview ends with `dry_run_complete`. On a real run, `saved_chunks_checked` reports how many verified chunks will be reused and how many need repair.
 
-## Web UI prototype
-
-Open [docs/designs/web-ui.html](docs/designs/web-ui.html) from a local checkout in a browser. Select **Play demo** to advance the simulated queue. Select a machine and a segment to inspect the file, or use **Matrix** to see how workers share jobs. **Timing** compares transfer and encoding times. **Events** shows interruptions and retries.
-
-Select **Add videos** to choose files and settings. **Add to demo** changes the simulation. To encode for real, use **Copy command** and run it in Bash or zsh in the directory containing the files, with `ferris-swarm` on your PATH. The generated commands use `--local only`. Check **Dry run** to preview first.
-
-The prototype runs offline with sample telemetry. File selection stays in the browser. It never uploads or encodes media or connects to workers. Reload the page to reset the demo.
-
 ## Add a worker
 
-See [Finding workers on a LAN](MDNS_IMPLEMENTATION.md) for discovery troubleshooting or run `./test_mdns.sh` on Linux to try pairing and a remote encode on an isolated virtual network.
+For the dashboard, see [Connect from the dashboard](MDNS_IMPLEMENTATION.md#connect-from-the-dashboard). For CLI discovery troubleshooting, see [Finding workers on a LAN](MDNS_IMPLEMENTATION.md) or run `./test_mdns.sh` on Linux to try pairing and a remote encode on an isolated virtual network.
 
 On the encoding host, run the worker in a private terminal.
 
@@ -160,7 +178,7 @@ For x264, `workers --codec x264` now reports the encoder core and revision when 
 
 Run `cargo test --workspace --locked` with FFmpeg including libx264 and libsvtav1, ffprobe and permission to bind loopback sockets. The transport and CLI tests start isolated workers on ephemeral ports.
 
-For the optional browser checks, use Node.js with the `playwright` package and its Chromium browser installed. Run `node scripts/check_web_ui.cjs`. You can set `CHROMIUM_BIN` to an existing Chromium executable. The checks open the local HTML file at four widths and fail on unexpected network requests.
+For browser checks, build the release binary and run `node scripts/check_web_ui.cjs` with Playwright, Chromium and FFmpeg including libx264, libx265, libsvtav1, libaom-av1, FFV1 and AAC. Set `FERRIS_SWARM_BIN` or `CHROMIUM_BIN` to override the executables. This test runs two temporary dashboards on loopback. It exercises all four encoders, the file picker, drag-and-drop, interruption and resume, pairing, CPU limits, concurrent jobs and downloads. It checks decoded video and audio and tests the interface at four widths.
 
 ## Check media on one machine
 

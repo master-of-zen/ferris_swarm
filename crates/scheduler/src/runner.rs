@@ -131,6 +131,13 @@ impl JobRunner {
             let reused_chunks = saved_count(&store);
             emit(JobEvent::SavedChunksChecked {
                 reused_chunks,
+                reused_frames: store
+                    .data
+                    .chunks
+                    .iter()
+                    .filter(|record| record.output_sha256.is_some())
+                    .map(|record| record.plan.expected_frames)
+                    .sum(),
                 invalid_chunks: before - reused_chunks,
                 known_chunks: store.data.chunks.len() as u32,
             });
@@ -362,6 +369,7 @@ impl Job<'_> {
                     chunk_id: task.id,
                     worker_id: executor.worker_id().into(),
                     attempt: task.failures + 1,
+                    expected_frames: plan.expected_frames,
                 });
                 running.push(
                     async move {
@@ -429,9 +437,11 @@ impl Job<'_> {
                             (self.emit)(JobEvent::ChunkCompleted {
                                 chunk_id, worker_id, encoded_bytes: receipt.encoded_bytes, encoded_frames: receipt.encoded_frames,
                                 avg_fps: receipt.avg_fps, completed_chunks: completed, known_total_chunks: store.data.chunks.len() as u32,
+                                upload_ms: receipt.upload_ms, encode_ms: receipt.encode_ms, download_ms: receipt.download_ms,
                             });
                         }
                         Err(DomainError::WorkerSaturated(hint)) => {
+                            (self.emit)(JobEvent::ChunkDeferred { chunk_id, worker_id });
                             worker.caps.capacity = hint;
                             worker.caps.capacity.free_slots = 0;
                             ready.push_back(task);

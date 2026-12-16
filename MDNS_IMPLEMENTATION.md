@@ -2,7 +2,17 @@
 
 Ferris Swarm clients discover workers directly. The current workspace uses one `ferris-swarm` binary on both computers. The former constellation server and its registration API are retired.
 
-## Pair a second computer
+## Connect from the dashboard
+
+1. Open **Ferris Swarm** on both computers. On the computer offering CPU time, go to **Workers → Start worker**. Choose the slot limit and port. Enable **Allow other computers to connect** on a trusted network. Leaving it unchecked binds the worker to loopback for testing.
+2. Select **Start worker**, then **Copy pairing code**. Transfer the private code to the client through a trusted channel. Anyone with the code can authenticate to that worker.
+3. On the client, open **Workers**. Select **Pair** beside a discovered machine or **Pair worker** to enter the code directly. If needed, set **Endpoint override** to the reachable HTTPS address. Choose **Pair worker** to verify the identity and certificate before saving the connection.
+4. Check the worker's free slots and encoder versions. The pencil button gives the worker a name on this client. When adding videos, select **Paired workers only** or another remote policy under **Encode on**. Check specific workers to limit the pool.
+5. **Stop worker** stops the service on the host. **Forget** removes the client's saved connection. The worker's credentials remain valid on other paired clients. Statically configured workers are managed in the peers file.
+
+The dashboard itself always stays on the local computer. Only the authenticated worker service listens on the network. When network access is enabled it binds to all IPv4 interfaces. Check the host firewall before offering slots. Keep the worker app running until the remote jobs finish.
+
+## Pair a second computer from the CLI
 
 1. Run `ferris-swarm worker` in a private terminal on the computer that will encode video. Keep its pairing information private.
 2. Run `ferris-swarm workers` on the client. A worker that has announced itself can appear as **unpaired**.

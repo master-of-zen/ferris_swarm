@@ -14,6 +14,21 @@ use tokio_util::sync::CancellationToken;
 use super::pair;
 use crate::{Result, cli::Pool, config::Config, invalid};
 
+/// Concurrent browser jobs share one local pool. Peer selections use saved
+/// identities, so a discovered address change cannot redirect them to strangers.
+#[derive(Clone, Copy)]
+pub struct Session<'a> {
+    pub local: &'a Arc<WorkerEngine>,
+    pub worker_ids: &'a [String],
+}
+
+pub fn discovery(records: Vec<PeerRecord>, mdns: bool) -> LayeredPeerDiscovery {
+    let (paired, fixed) = records
+        .into_iter()
+        .partition(|record| record.source == PeerSource::Paired && record.cert_sha256.is_some());
+    LayeredPeerDiscovery::new(paired, fixed, mdns)
+}
+
 async fn explicit_peer(endpoint: &str, records: &[PeerRecord]) -> Result<PeerRecord> {
     pair::check_endpoint(endpoint)?;
     if let Some(existing) = records
@@ -44,6 +59,7 @@ pub async fn candidates(
     pool: &Pool,
     codec: Codec,
     show_local: bool,
+    session: Option<Session<'_>>,
 ) -> Result<Vec<Arc<dyn ChunkExecutor>>> {
     let mode = pool.local.unwrap_or(cfg.client.local_mode);
     let records = if mode == LocalMode::Only {
@@ -56,17 +72,15 @@ pub async fn candidates(
     } else {
         pair::read(&cfg.client.peers_file)?.peers
     };
-    let mut paired = Vec::new();
-    let mut fixed = Vec::new();
-    if pool.peers.is_empty() {
-        for record in records {
-            if record.source == PeerSource::Paired && record.cert_sha256.is_some() {
-                paired.push(record);
-            } else {
-                fixed.push(record);
-            }
-        }
+    let selected = session.map_or(&[][..], |s| s.worker_ids);
+    let discovery = if pool.peers.is_empty() {
+        let records = records
+            .into_iter()
+            .filter(|record| selected.is_empty() || selected.contains(&record.worker_id))
+            .collect();
+        discovery(records, mode != LocalMode::Only && cfg.client.mdns)
     } else {
+        let mut fixed = Vec::new();
         for result in join_all(pool.peers.iter().map(|e| explicit_peer(e, &records))).await {
             match result {
                 Ok(record) => fixed.push(record),
@@ -76,18 +90,18 @@ pub async fn candidates(
                 ),
             }
         }
-    }
-    let discovery = LayeredPeerDiscovery::new(
-        paired,
-        fixed,
-        mode != LocalMode::Only && cfg.client.mdns && pool.peers.is_empty(),
-    );
+        LayeredPeerDiscovery::new(vec![], fixed, false)
+    };
     let local = async {
         if mode == LocalMode::Off {
             return Ok(None);
         }
+        if let Some(session) = session {
+            return Ok(Some(Arc::clone(session.local)));
+        }
         WorkerEngine::initialize_local_for(cfg.worker.engine("local".into())?, &[codec])
             .await
+            .map(Arc::new)
             .map(Some)
     };
     let (peers, local) = tokio::join!(discovery.discover_peers(), local);
@@ -101,7 +115,7 @@ pub async fn candidates(
                     slots.total_slots, slots.threads_per_slot
                 );
             }
-            clients.push(Arc::new(LocalChunkExecutor::new(Arc::new(engine))));
+            clients.push(Arc::new(LocalChunkExecutor::new(engine)));
         },
         Err(error) if matches!(mode, LocalMode::Only | LocalMode::On) => return Err(error),
         Err(error) => eprintln!("local  error  {error}"),
@@ -140,7 +154,7 @@ pub async fn run(cfg: &Config, pool: Pool, cancel: CancellationToken) -> Result<
     spec.validate()?;
     let mode = pool.local.unwrap_or(cfg.client.local_mode);
     let listing = async {
-        let workers = candidates(cfg, &pool, spec.codec, false).await?;
+        let workers = candidates(cfg, &pool, spec.codec, false, None).await?;
         let runner = JobRunner::new(Arc::new(FfmpegMediaPipeline::default()), workers);
         let active = runner
             .inspect_pool(

@@ -15,6 +15,7 @@ name = "ferris-swarm"
 path = "src/main.rs"
 
 [dependencies]
+axum.workspace = true
 clap.workspace = true
 dirs.workspace = true
 ferris-swarm-domain.workspace = true
@@ -24,6 +25,7 @@ ferris-swarm-transport.workspace = true
 ferris-swarm-worker.workspace = true
 futures.workspace = true
 indicatif.workspace = true
+percent-encoding = "2"
 reqwest.workspace = true
 rpassword.workspace = true
 serde.workspace = true
@@ -35,3 +37,4 @@ toml.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true

@@ -25,6 +25,46 @@ fn ffmpeg_available() -> bool {
     which::which("ffmpeg").is_ok() && which::which("ffprobe").is_ok()
 }
 
+#[tokio::test]
+async fn incoming_requests_observe_the_host_and_remote_slot_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = |id: &str, slots| {
+        let mut cfg = WorkerConfig::default_for_temp(id.into(), dir.path().into());
+        cfg.cpu_slots = Some(slots);
+        cfg.min_free_disk_bytes = 0;
+        cfg.max_input_bytes = 1024;
+        cfg
+    };
+    let host = WorkerEngine::initialize_local_for(config("local", 2), &[])
+        .await
+        .unwrap();
+    let mut worker = WorkerEngine::initialize(config("shared", 1)).await.unwrap();
+    worker.share_host_capacity(&host).unwrap();
+    let caps = worker.capabilities();
+    assert_eq!(caps.capacity.total_slots, 1);
+    assert_eq!(
+        caps.capabilities.cpu_pool.threads_per_slot,
+        host.capabilities().capabilities.cpu_pool.threads_per_slot
+    );
+    let mut lease = worker.try_admit_remote(Uuid::new_v4()).unwrap();
+    assert_eq!(host.capabilities().capacity.free_slots, 1);
+    assert_eq!(worker.capabilities().capacity.free_slots, 0);
+    assert!(matches!(worker.try_admit_remote(Uuid::new_v4()),
+        Err(DomainError::WorkerSaturated(hint)) if hint.total_slots == 1 && hint.free_slots == 0));
+    let local = host.try_acquire_scan_permit().unwrap();
+    assert!(host.try_acquire_scan_permit().is_none());
+    lease.release_compute_slot();
+    assert_eq!(worker.capabilities().capacity.free_slots, 1);
+    let other = host.try_acquire_scan_permit().unwrap();
+    assert_eq!(worker.capabilities().capacity.free_slots, 0);
+    assert!(matches!(worker.try_admit_remote(Uuid::new_v4()),
+        Err(DomainError::WorkerSaturated(hint)) if hint.total_slots == 1 && hint.free_slots == 0));
+    drop((local, other));
+    assert_eq!(worker.capabilities().capacity.free_slots, 1);
+    assert_eq!(host.capabilities().capacity.free_slots, 2);
+    lease.guard.cleanup_now().await;
+}
+
 fn generate_synthetic_video(out_path: &Path, with_audio: bool, hdr10: bool, duration_secs: u32) {
     let mut cmd = Command::new("ffmpeg");
     cmd.args([

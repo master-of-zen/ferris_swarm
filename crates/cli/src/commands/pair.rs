@@ -74,13 +74,18 @@ pub async fn run(path: &Path, args: Pair) -> Result<()> {
         io::stdin().read_line(&mut line)?;
         line
     };
-    let token = PairingTokenV1::decode_uri(&text)
-        .map_err(|_| invalid("invalid fswarm://v1/ pairing URI"))?;
+    let id = pair(path, &text, args.endpoint).await?;
+    println!("Paired {id}. Check availability with ferris-swarm workers.");
+    Ok(())
+}
+
+pub async fn pair(path: &Path, text: &str, endpoint: Option<String>) -> Result<String> {
+    let token = PairingTokenV1::decode_uri(text)
+        .map_err(|_| invalid("Invalid pairing code. Copy the entire code from the worker."))?;
     let pin = token.cert_sha256_hex();
-    let endpoint = args
-        .endpoint
+    let endpoint = endpoint
         .or(token.endpoint_hint)
-        .ok_or_else(|| invalid("provide --endpoint https://host:port"))?;
+        .ok_or_else(|| invalid("This code has no address. Provide the worker's HTTPS endpoint."))?;
     check_endpoint(&endpoint)?;
     let record = PeerRecord {
         worker_id: token.worker_id,
@@ -99,16 +104,20 @@ pub async fn run(path: &Path, args: Pair) -> Result<()> {
         return Err(invalid("worker identity or protocol mismatch"));
     }
     update(path, |data| {
+        if data.peers.iter().any(|p| {
+            p.source != PeerSource::Paired
+                && (p.worker_id == record.worker_id || p.endpoint == record.endpoint)
+        }) {
+            return Err(invalid(
+                "This address or worker ID belongs to a static entry in peers.toml.",
+            ));
+        }
         data.peers
             .retain(|p| p.worker_id != record.worker_id && p.endpoint != record.endpoint);
         data.peers.push(record);
         Ok(())
     })?;
-    println!(
-        "Paired {}. Check availability with ferris-swarm workers.",
-        caps.worker_id
-    );
-    Ok(())
+    Ok(caps.worker_id)
 }
 
 pub fn saved(path: &Path) -> Result<()> {
@@ -128,6 +137,12 @@ pub fn saved(path: &Path) -> Result<()> {
 }
 
 pub fn unpair(path: &Path, worker_id: &str) -> Result<()> {
+    forget(path, worker_id)?;
+    println!("Forgot {worker_id} on this client. The worker's credentials are unchanged.");
+    Ok(())
+}
+
+pub fn forget(path: &Path, worker_id: &str) -> Result<()> {
     update(path, |data| {
         let index = data
             .peers
@@ -144,9 +159,7 @@ pub fn unpair(path: &Path, worker_id: &str) -> Result<()> {
         }
         data.peers.remove(index);
         Ok(())
-    })?;
-    println!("Forgot {worker_id} on this client. The worker's credentials are unchanged.");
-    Ok(())
+    })
 }
 
 fn update(path: &Path, edit: impl FnOnce(&mut Peers) -> Result<()>) -> Result<()> {

@@ -3,6 +3,7 @@ mod commands;
 mod config;
 mod logging;
 mod progress;
+mod web;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -82,6 +83,11 @@ async fn run(cli: Cli) -> Result<()> {
     });
     tracing::info!("ferris-swarm started");
     let result = match cli.command {
+        Command::Web {
+            port,
+            no_open,
+            data_dir,
+        } => web::run(config, port, no_open, data_dir, cancel).await,
         Command::Encode(args) => commands::encode::run(&config, args, cancel).await,
         Command::Workers { saved: true, .. } => commands::pair::saved(&config.client.peers_file),
         Command::Workers { pool, .. } => commands::workers::run(&config, pool, cancel).await,

@@ -324,6 +324,8 @@ pub enum JobEvent {
     },
     SavedChunksChecked {
         reused_chunks: u32,
+        #[serde(default)]
+        reused_frames: u64,
         invalid_chunks: u32,
         known_chunks: u32,
     },
@@ -338,6 +340,13 @@ pub enum JobEvent {
         chunk_id: u32,
         worker_id: String,
         attempt: u32,
+        #[serde(default)]
+        expected_frames: u64,
+    },
+    /// The remote slot was claimed before admission. The chunk returns to the queue.
+    ChunkDeferred {
+        chunk_id: u32,
+        worker_id: String,
     },
     ChunkProgress {
         chunk_id: u32,
@@ -363,6 +372,12 @@ pub enum JobEvent {
         encoded_bytes: u64,
         encoded_frames: u64,
         avg_fps: f64,
+        #[serde(default)]
+        upload_ms: u64,
+        #[serde(default)]
+        encode_ms: u64,
+        #[serde(default)]
+        download_ms: u64,
         completed_chunks: u32,
         known_total_chunks: u32,
     },

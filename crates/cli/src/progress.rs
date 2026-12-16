@@ -56,7 +56,11 @@ impl Dashboard {
                 self.overall.set_position(u64::from(*completed_chunks));
                 Some(worker_id)
             },
-            JobEvent::ChunkFailed {
+            JobEvent::ChunkDeferred {
+                worker_id,
+                chunk_id,
+            }
+            | JobEvent::ChunkFailed {
                 worker_id,
                 chunk_id,
                 ..
@@ -191,6 +195,7 @@ pub fn renderer(mode: Progress, dry_run: bool) -> JobEventCallback {
                 reused_chunks,
                 invalid_chunks,
                 known_chunks,
+                ..
             } => {
                 let mut detail =
                     format!("Resuming · reusing {reused_chunks}/{known_chunks} verified chunks");
@@ -238,7 +243,14 @@ pub fn renderer(mode: Progress, dry_run: bool) -> JobEventCallback {
                 chunk_id,
                 worker_id,
                 attempt,
+                ..
             } => format!("{worker_id} · chunk {chunk_id} · attempt {attempt}"),
+            JobEvent::ChunkDeferred {
+                chunk_id,
+                worker_id,
+            } => {
+                format!("{worker_id} busy · chunk {chunk_id} returned to the queue")
+            },
             JobEvent::ChunkProgress {
                 worker_id,
                 chunk_id,
