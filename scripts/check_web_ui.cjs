@@ -58,6 +58,10 @@ async function launch(name) {
 
 async function open(app,width=1366,theme='light') {
   const page = await browser.newPage({viewport:{width,height:860},colorScheme:theme,acceptDownloads:true});
+  return connect(page,app);
+}
+
+async function connect(page,app) {
   const file = pathToFileURL(app.shortcut).href;
   page.setDefaultTimeout(10000);
   page.on('pageerror',e=>errors.push(e.message));
@@ -117,7 +121,7 @@ async function submit(page, label) {
 
 async function choose(page, files, codec='x264', preset=0) {
   const add = button(page,'Add videos');
-  if (await add.getAttribute('data-act')==='add') await add.click();
+  if (!await dialog(page).isVisible() && await add.getAttribute('data-act')==='add') await add.click();
   const clicked = page.waitForEvent('filechooser');
   if (await dialog(page).isVisible()) await dialog(page).locator('[data-act=choose]').click();
   else await add.click();
@@ -168,11 +172,12 @@ async function localTest(client, page, source) {
   await submit(page,'Add to queue');
   const {jobs:[ready]} = await state(page);
   assert.equal(ready.status,'ready');
-  await page.locator('[data-act=filter][data-id=finished]').click();
+  await page.locator('.tabs [data-id=finished]').click();
   await page.reload();
   await page.getByText('No finished videos yet',{exact:true}).waitFor();
   await page.locator('[data-act=filter][data-id=queue]').click();
   await click(page,'Start');
+  await page.locator('[data-act=expand]:focus').waitFor();
   await waitForJob(page,ready.id,j=>j.report.verified>0,'first segment');
   await click(page,'Pause');
   await button(page,'Resume').waitFor();
@@ -215,6 +220,8 @@ async function pairTest(page, worker, source) {
   await dialog(worker).locator('[name=slots]').fill('1');
   await submit(worker,'Start worker');
   assert.equal((await state(worker)).share.caps.capacity.total_slots,1);
+  await worker.locator('.sharing').getByText(/This computer only/).waitFor();
+  await fits(worker,390,'Sharing locally');
   await click(worker,'Set CPU limit');
   await dialog(worker).getByText(/stop the shared worker/).waitFor();
   await dialog(worker).locator('.left').click();
@@ -235,6 +242,10 @@ async function pairTest(page, worker, source) {
   await page.locator('#dialog-error').waitFor();
   await dialog(page).locator('[name=code]').fill(privateCode);
   await submit(page,'Pair worker');
+  await click(page,'Name worker');
+  await dialog(page).locator('[name=name]').fill('This computer');
+  await submit(page,'Save name');
+  await page.locator('.worker h3').filter({hasText:/This computer \([a-f0-9]{8}\)/}).waitFor();
   await click(page,'Name worker');
   await dialog(page).locator('[name=name]').fill('Studio workstation');
   await submit(page,'Save name');
@@ -260,6 +271,23 @@ async function pairTest(page, worker, source) {
   assert.ok(done.report.timings.every(row=>row.worker===id && row.encode_ms>0));
   await click(page,'Matrix');
   await page.getByText('Studio workstation',{exact:true}).first().waitFor();
+  await click(page,'Events');
+  await page.locator('.message').filter({hasText:'Studio workstation'}).first().waitFor();
+  assert.ok(!(await page.locator('.timeline').innerText()).includes(id));
+
+  // Keep a second job waiting for this specific worker while removing its pairing.
+  await click(page,'Queue');
+  await choose(page,source,'x264',2);
+  const form = dialog(page);
+  await form.locator('[name=mode]').selectOption('off');
+  await form.getByLabel('Studio workstation').check();
+  await form.locator('[name=crf]').fill('19.8');
+  await form.locator('summary').click();
+  await form.locator('[name=pixel_format]').selectOption('yuv420p10le');
+  await form.locator('[name=options]').fill('keyint=48\nref=2');
+  await submit(page,'Add to queue');
+  const pending = (await state(page)).jobs.at(-1);
+  assert.deepEqual(pending.settings.workers,[id]);
   await click(worker,'Stop worker');
   await submit(worker,'Stop worker');
   await button(worker,'Start worker').waitFor();
@@ -267,13 +295,56 @@ async function pairTest(page, worker, source) {
   await dialog(worker).locator('[name=reset]').check();
   await submit(worker,'Save CPU limit');
   await worker.getByText(/2 CPU slots/).waitFor();
-  await click(page,'Workers');
+  let releaseProbe;
+  const held = new Promise(resolve=>{releaseProbe=resolve;});
+  await page.route('**/api/workers',route=>held.then(()=>route.continue()),{times:1});
+  try {
+    await click(page,'Workers');
+    await page.getByText('Checking workers…',{exact:true}).waitFor();
+    assert.equal(await page.locator('.worker .ready').count(),0,'Stale worker shown as ready');
+  } finally { releaseProbe(); }
   await page.locator('.offline').first().waitFor();
   await click(page,'Forget');
+  await form.getByText(/Studio workstation/).waitFor();
   await submit(page,'Forget worker');
   await button(page,'Forget').waitFor({state:'hidden'});
   assert.equal(Object.keys((await state(page)).names).length,0);
   console.log('PASS second dashboard, start worker, invalid pairing, pair, rename, scoped remote encode, 144 decoded frames, matching AAC, stop and forget');
+  await click(page,'Queue');
+  const row = page.locator(`[data-job="${pending.id}"]`);
+  await row.getByText('Unpaired',{exact:true}).waitFor();
+  assert.equal(await button(row,'Start').count(),0);
+  await click(row,'Manage workers');
+  await button(page,'Pair worker').waitFor();
+  await page.goBack();
+  await click(row,'Edit settings');
+  assert.ok(await form.locator('[name=crf]').evaluate(el=>el.value==='19.8' && el.validity.valid));
+  await form.getByText(/no longer paired/).waitFor();
+  await click(form,'Cancel');
+  await row.locator('[data-act=expand]').click();
+  await row.locator('.inspector').getByText(/keyint=48/).waitFor();
+  await click(row,'Reuse settings');
+  await choose(page,source,null);
+  assert.equal(await form.locator('[name=mode]').inputValue(),'only');
+  await submit(page,'Start encoding');
+  const copy = (await state(page)).jobs.at(-1);
+  assert.notEqual(copy.id,pending.id);
+  assert.deepEqual(copy.settings,{...pending.settings,mode:'only',workers:[]});
+  const encoded = await waitForJob(page,copy.id,j=>j.status==='finished','reused encoder settings');
+  const original = (await state(page)).jobs.find(j=>j.id===pending.id);
+  assert.equal(original.started,null);
+  await click(row,'Remove job');
+  await submit(page,'Remove job');
+  await page.locator('.tabs [data-id=finished]').click();
+  const output = page.locator(`[data-job="${copy.id}"]`);
+  await output.locator('[data-act=expand]').click();
+  const direction = encoded.output_bytes > encoded.bytes ? 'larger' : 'smaller';
+  await output.locator('.inspector').getByText(new RegExp('% '+direction)).waitFor();
+  const decoded = await downloaded(page,copy.id,source,144);
+  assert.equal(decoded.video.pix_fmt,'yuv420p10le');
+  await click(output,'Remove job');
+  await submit(page,'Remove job');
+  console.log('PASS worker names, unpaired job recovery, fractional CRF, local-only settings reuse, 144 decoded 10-bit frames, matching AAC and size comparison');
 }
 
 async function batchTest(page,source) {
@@ -300,6 +371,7 @@ async function batchTest(page,source) {
   await dialog(page).locator('[name=codec]').selectOption('x265');
   await dialog(page).locator('[name=preset]').selectOption('0');
   await submit(page,'Save settings');
+  await rows.first().locator('[data-act=edit]:focus').waitFor();
   await click(page,'Increase concurrent jobs');
   await until(async()=>(await state(page)).limit===2,'two-job limit');
   await click(page,'Start all ready');
@@ -435,7 +507,7 @@ async function correctionTest(client,page,source) {
   // With both tabs populated, keep the chosen filter, inspector and event scope.
   await choose(page,source);
   await submit(page,'Add to queue');
-  const finished = page.locator('[data-act=filter][data-id=finished]');
+  const finished = page.locator('.tabs [data-id=finished]');
   await page.locator('[data-act=filter][data-id=queue][aria-pressed=true]').waitFor();
   await finished.click();
   await row.locator('[data-act=expand]').click();
@@ -450,6 +522,22 @@ async function correctionTest(client,page,source) {
   assert.equal(await page.locator('#scope').inputValue(),review.id);
   await page.locator('.event .title').first().click();
   await row.locator('.inspector').waitFor();
+  await page.goBack();
+  await page.locator('#issues').waitFor();
+  assert.ok(await page.locator('#issues').isChecked());
+  assert.equal(await page.locator('#scope').inputValue(),review.id);
+  await page.goForward();
+  await click(row,'Segment timing');
+  await page.locator('#scope').selectOption(phone.id);
+  await click(page,'Events');
+  assert.equal(await page.locator('#scope').inputValue(),review.id);
+  assert.ok(await page.locator('#issues').isChecked());
+  await click(page,'Matrix');
+  await click(page,'Timing');
+  assert.equal(await page.locator('#scope').inputValue(),phone.id);
+  await click(page,'Queue');
+  await row.locator('.inspector').waitFor();
+  console.log('PASS Back and Forward through job details, independent Timing and Events filters');
   const output = join(client.home,'data',review.id,'result.mkv');
   fs.renameSync(output,output+'.held');
   await click(row,'Download');
@@ -526,6 +614,54 @@ async function widths(page) {
   }
 }
 
+async function connectionTest(source) {
+  const app = await launch('connection');
+  const context = await browser.newContext({viewport:{width:360,height:660}});
+  const page = await connect(await context.newPage(),app);
+  const other = await context.newPage();
+  await other.addInitScript(()=>{
+    Object.defineProperty(window,'sessionStorage',{get(){throw new DOMException('Denied','SecurityError');}});
+  });
+  await connect(other,app);
+  await click(other,'Use dark theme');
+  await choose(other,source);
+  const form = dialog(other);
+  const quality = form.locator('[name=crf]');
+  await quality.fill('23.7');
+  await other.route('**/api/workers/saved',route=>route.abort(),{times:1});
+  await form.locator('[name=mode]').selectOption('off');
+  await click(form,'Retry worker list');
+  await form.getByText(/Pair workers from/).waitFor();
+  await form.locator('[name=mode]').selectOption('only');
+  const loseConnection = async tab => {
+    await tab.route('**/api/state',route=>route.abort());
+    await tab.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+    await tab.locator('#connection.lost').waitFor({state:'attached'});
+  };
+  await loseConnection(other);
+  await form.locator('#dialog-offline').waitFor();
+  assert.ok(await button(form,'Start encoding').isDisabled());
+  await fits(other,360,'Connection lost during editing');
+  await other.unroute('**/api/state');
+  await click(form,'Retry now');
+  await form.locator('#dialog-offline').waitFor({state:'hidden'});
+  assert.equal(await quality.inputValue(),'23.7');
+  assert.equal(await form.locator('.file').count(),1);
+  assert.ok(await button(form,'Start encoding').isEnabled());
+  await loseConnection(page);
+  assert.ok(await button(page,'Add videos').isDisabled());
+  assert.ok(await button(page,'Quit Ferris Swarm').isDisabled());
+  await page.unroute('**/api/state');
+  await click(page,'Retry connection');
+  await page.getByText('Connected',{exact:true}).waitFor();
+  await quit(page,app);
+  await other.getByText('Ferris Swarm has stopped',{exact:true}).waitFor();
+  assert.ok(!await form.isVisible());
+  assert.equal(await other.locator('nav button').count(),0);
+  await context.close();
+  console.log('PASS blocked session storage, offline actions, retry with file and draft intact, shutdown across tabs');
+}
+
 async function main() {
   if (!fs.existsSync(binary)) throw new Error('Build ferris-swarm in release mode or set FERRIS_SWARM_BIN.');
   const original = clip('first.mkv',16,true);
@@ -552,12 +688,14 @@ async function main() {
   await click(page,'Queue');
   await page.locator('.job [data-act=remove]').first().click();
   await submit(page,'Remove job');
+  await page.locator('.job').first().locator('[data-act=expand]:focus').waitFor();
   assert.equal((await state(page)).jobs.length,5);
   assert.ok(fs.existsSync(original) && fs.existsSync(other));
   await interruptedBatchTest(client,page,other);
   await correctionTest(client,page,other);
   await quit(page,client);
   await restartTest(original);
+  await connectionTest(other);
   assert.deepEqual(errors,[]);
   console.log('PASS restart, history, removal, originals intact and clean shutdown');
 }

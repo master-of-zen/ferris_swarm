@@ -1,4 +1,4 @@
-import {$, esc, icon, btn, square, option, bytes, count, clock, workerName, ratio, track, modes, codecs, inProgress} from './ui.js';
+import {$, esc, icon, btn, square, option, bytes, count, clock, workerName, eventText, ratio, track, modes, codecs, inProgress, readyToStart, presetLabel} from './ui.js';
 
 export const pages = {queue:'Queue', workers:'Workers', matrix:'Matrix', timing:'Timing', events:'Events'};
 const stamps = {
@@ -75,6 +75,7 @@ function actions(job) {
   const edit = square('edit','Edit settings','edit',id);
   const remove = square('remove','Remove job','remove',id,'danger');
   const cancel = square('cancel','Cancel job','stop',id,'danger');
+  if (job.workerIssue) return action('edit','Edit settings','edit','primary') + remove;
   switch (status) {
     case 'needs_settings': return action('edit','Fix settings','edit','primary') + remove;
     case 'ready': return action('start','Start','play','primary') + edit + remove;
@@ -107,14 +108,22 @@ function performance(job) {
 
 export function tabTitle(jobs) {
   const active = jobs.filter(inProgress);
-  const failed = jobs.filter(j => j.status === 'failed').length;
-  const review = jobs.filter(j => j.status === 'needs_settings' || (j.status === 'finished' && j.error)).length;
+  const failed = jobs.filter(j => j.status === 'failed' && !j.workerIssue).length;
+  const review = jobs.filter(j => j.workerIssue || j.status === 'needs_settings' || (j.status === 'finished' && j.error)).length;
   const label = active.length > 1 ? active.length+' active'
     : active.length ? performance(active[0]).pct+'% '+stamps[active[0].status][0]
     : failed ? failed+' failed'
     : review ? review+' to review'
     : jobs.length && jobs.every(j=>j.status === 'finished') ? 'Finished' : '';
   return label ? label+' · Ferris Swarm' : 'Ferris Swarm';
+}
+
+function sizeChange(job) {
+  const difference = job.output_bytes - job.bytes;
+  if (!difference) return 'Same size';
+  const percent = Math.abs(difference) * 100 / job.bytes;
+  const amount = percent < 0.1 ? '<0.1' : count(Math.round(percent * 10)/10);
+  return `${amount}% ${difference > 0 ? 'larger' : 'smaller'}`;
 }
 
 function inspector(job,metrics) {
@@ -127,7 +136,8 @@ function inspector(job,metrics) {
       <p class="dim small">${esc(modes[s.mode])}${s.workers.length ? ' · '+esc(s.workers.map(workerName).join(', ')) : ''}</p></div>
     <div class="stats">
       ${stat('Source',`${v.codec} · ${r.width || v.width}×${r.height || v.height}`)}
-      ${stat('Output',`${codecs[s.codec].name} · CRF ${s.crf} · P${s.preset}`)}
+      ${stat('Output',`${codecs[s.codec].name} · CRF ${s.crf}`)}
+      ${stat('Speed preset',presetLabel(s.codec,s.preset))}
       ${stat('Pixel format',r.format || s.pixel_format || v.format)}
       ${stat('Verified frames',`${count(r.verified_frames)} / ${r.frames ? count(r.frames):'—'}`)}
       ${stat('Segments',`${r.verified} / ${r.total ?? '—'}${r.reused ? ' · '+r.reused+' reused' : ''}`)}
@@ -136,13 +146,15 @@ function inspector(job,metrics) {
       ${average ? stat('Run average',average.toFixed(1)+' fps') : ''}
       ${eta ? stat('Estimated time left',eta) : ''}
       ${r.scanned && !r.total ? stat('Scanned frames',count(r.scanned)) : ''}
-      ${job.output_bytes ? stat('Output size',bytes(job.output_bytes)) : ''}
+      ${job.output_bytes ? stat('Source → output',`${bytes(job.bytes)} → ${bytes(job.output_bytes)}`) + stat('Size change',sizeChange(job)) : ''}
     </div>
+    ${s.options?.length ? `<div class="stack tight"><span class="label">Encoder options</span><div class="mono small wrap">${s.options.map(esc).join(' · ')}</div></div>` : ''}
     ${active.map(([id,slot]) => segment(id,slot,
       `<span class="truncate" title="${esc(workerName(slot.worker))}">${esc(workerName(slot.worker))}</span>`)).join('')}
-    ${r.events[0] ? `<p class="job-note">${esc(r.events[0].message)}</p>` : ''}
+    ${r.events[0] ? `<p class="job-note">${esc(eventText(r.events[0].message))}</p>` : ''}
     <div class="inline-actions">${link('events','Events',job.id)}${r.timings.length ? link('timing','Segment timing',job.id) : ''}
-      ${r.workers.length ? link('nav','Worker matrix','matrix') : ''}</div>
+      ${r.workers.length ? link('nav','Worker matrix','matrix') : ''}
+      ${link('reuse','Reuse settings',job.id)}</div>
   </div>`;
 }
 
@@ -150,7 +162,7 @@ function jobRow(job, expanded) {
   const {report:r, settings:s, status} = job;
   const metrics = performance(job);
   const {speed,pct,eta,current} = metrics;
-  const detail = status === 'finished' ? (job.error ? 'Check output' : bytes(job.output_bytes))
+  const detail = status === 'finished' ? (job.error ? 'Check output' : `${bytes(job.output_bytes)} · ${esc(sizeChange(job))}`)
     : status === 'needs_settings' ? 'Upload saved'
     : r.saved ? `${count(r.saved)} saved · ${status === 'running' ? 'Rechecking' : 'Recheck on resume'}`
     : status === 'running' && r.phase === 'Scanning scenes' && r.scanned ? `Scanned ${count(r.scanned)} / ${count(r.frames)}`
@@ -165,7 +177,7 @@ function jobRow(job, expanded) {
         ${icon('chevron',14)}
       </button>
       <div class="format">${codecs[s.codec].name}<small>CRF ${s.crf} · P${s.preset}</small></div>
-      <div class="status-wrap">${badge(status)}</div>
+      <div class="status-wrap">${badge(job.workerIssue ? 'unpaired' : status)}</div>
       <div class="progress">
         <div class="meter" role="progressbar" aria-label="Encode progress for ${esc(job.label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" title="Includes frames in active segments. Segments are verified before the video is combined.">
           ${track(pct,status === 'paused' ? 'held' : '')}<span class="mono">${pct}%</span>
@@ -175,7 +187,8 @@ function jobRow(job, expanded) {
       <div class="speed mono">${speed ? speed.toFixed(1)+' fps' : '—'}<small>${eta ? 'ETA '+eta : speed && !current ? 'Run avg.' : ''}</small></div>
       <div class="opts row">${actions(job)}</div>
     </div>
-    ${job.error ? `<div class="qerror ${status === 'needs_settings' ? 'warn' : ''}">${esc(job.error)}</div>` : ''}
+    ${job.workerIssue ? `<div class="qerror warn">${esc(job.workerIssue)} ${link('nav','Manage workers','workers')}</div>` : ''}
+    ${job.error && job.error !== job.workerIssue ? `<div class="qerror ${status === 'needs_settings' ? 'warn' : ''}">${esc(job.error)}</div>` : ''}
     ${expanded ? inspector(job,metrics) : ''}
   </article>`;
 }
@@ -200,7 +213,7 @@ export function queue(data, view) {
     ${btn('choose','Add videos','folder','','primary')}
   </div></div>` + machine(data,true);
   const tab = (label,key,n) => `<button type="button" data-act="filter" data-id="${key}" aria-pressed="${view.finished === (key === 'finished')}">${label} <span class="count">${n}</span></button>`;
-  const ready = active.filter(j => j.status === 'ready').length;
+  const ready = active.filter(readyToStart).length;
   const filters = `<div class="between">
     <div class="tabs">${tab('In queue','queue',active.length)}${tab('Finished','finished',done.length)}</div>
     <div class="row relax">${!view.finished && ready > 1 ? btn('start-all','Start all ready','play','','small') : ''}${limit(data.limit)}</div></div>`;
@@ -250,7 +263,8 @@ export function workers(data,view) {
       <div class="chip-icon">${icon('server',22)}</div>
       <div>
         <h2 class="subhead">${share ? 'Worker running on this computer' : 'Share this computer as a worker'}</h2>
-        ${share ? `<p class="wrap mono">${esc(share.endpoint)} · ${share.lan ? 'Network' : 'Loopback only'} · ${share.caps.capacity.free_slots}/${share.caps.capacity.total_slots} shared slots free</p>
+        ${share ? `<p class="wrap mono">${esc(share.endpoint)} · ${share.lan ? 'Network' : 'This computer only'} · ${share.caps.capacity.free_slots}/${share.caps.capacity.total_slots} shared slots free</p>
+          ${share.lan ? '' : '<p class="small">To share over the network, stop this worker and select <strong>Allow other computers to connect</strong> when you start it again.</p>'}
           <p class="wrap small">${esc(share.caps.capabilities.worker_id)}</p>` :
           '<p>Let paired clients send video segments here. Local encoding works while sharing is off.</p>'}
       </div>
@@ -284,10 +298,11 @@ export function matrix(data) {
 
 const ms = n => n >= 1000 ? (n/1000).toFixed(2)+' s' : n+' ms';
 export function timing(data,view) {
-  const jobs = data.jobs.filter(j => j.report.timings.length);
-  const job = jobs.find(j => j.id === view.scope) || jobs.find(inProgress) || jobs.at(-1);
+  const jobs = data.jobs.filter(j => j.report.timings.length || inProgress(j) || j.id === view.timingId);
+  const job = jobs.find(j => j.id === view.timingId) || jobs.find(inProgress) || jobs.at(-1);
   const title = `<div class="tools"><h1>Segment timing</h1>${job ? scope(jobs,job.id) : ''}</div>`;
-  if (!job) return title + empty('clock','Waiting for verified segments','Transfer and encoding times appear after the first segment finishes.',btn('nav','View queue','arrow','queue'));
+  if (!job?.report.timings.length) return title + empty('clock','Waiting for verified segments','Transfer and encoding times appear after the first segment finishes.',
+    job ? btn('inspect','View job','arrow',job.id) : btn('nav','View queue','arrow','queue'));
   const rows = job.report.timings;
   const total = t => t.upload_ms+t.encode_ms+t.download_ms;
   const maximum = Math.max(1,...rows.map(total));
@@ -306,15 +321,15 @@ export function timing(data,view) {
 }
 
 export function events(data,view) {
-  const entries = data.jobs.filter(j => !view.scope || view.scope === j.id)
+  const entries = data.jobs.filter(j => !view.eventId || view.eventId === j.id)
     .flatMap(j => j.report.events.filter(e => !view.issues || e.issue).map(e => ({event:e,job:j})))
     .sort((a,b) => b.event.time - a.event.time).slice(0,200);
   const title = `<div class="tools"><h1>Events</h1>
     <label class="check"><input type="checkbox" id="issues" ${view.issues ? 'checked' : ''}>Issues only</label>
-    ${data.jobs.length ? scope(data.jobs,view.scope,true) : ''}</div>`;
+    ${data.jobs.length ? scope(data.jobs,view.eventId,true) : ''}</div>`;
   const list = entries.map(({event:e,job}) =>
     `<div class="event"><time title="${esc(new Date(e.time).toLocaleString())}">${esc(new Date(e.time).toLocaleTimeString([], {hour12:false}))}</time>
-      ${jobLink(job)}<span class="message wrap ${e.issue?'error':''}">${esc(e.message)}</span></div>`).join('');
+      ${jobLink(job)}<span class="message wrap ${e.issue?'error':''}">${esc(eventText(e.message))}</span></div>`).join('');
   return title+(list ? `<div class="timeline panel">${list}</div><p class="dim small">Most recent 80 events per video · up to 200 shown.</p>` :
     empty('events',view.issues ? 'No issues recorded' : 'No events yet','Job activity, interruptions and retries appear here.'));
 }

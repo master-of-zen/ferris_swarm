@@ -40,7 +40,15 @@ export const codecs = {
   'x265': {name:'x265', description:'HEVC', max:9, preset:5}
 };
 export const modes = {only:'This computer only', auto:'Prefer paired workers', on:'This computer and paired workers', off:'Paired workers only'};
+const presets = ['Ultrafast','Superfast','Very fast','Faster','Fast','Medium','Slow','Slower','Very slow','Placebo'];
+export function presetLabel(codec, value) {
+  const spec = codecs[codec];
+  const label = codec.startsWith('x') ? presets[value]
+    : value === 0 ? 'Slowest' : value === spec.max ? 'Fastest' : value === spec.preset ? 'Default' : '';
+  return label ? `${value} · ${label}` : String(value);
+}
 export const inProgress = j => ['running','pausing','canceling'].includes(j.status);
+export const readyToStart = job => job.status === 'ready' && !job.workerIssue;
 export const bytes = n => {
   if (!Number.isFinite(n)) return '—';
   const index = Math.max(0, Math.min(4, Math.floor(Math.log2(n || 1)/10)));
@@ -55,9 +63,30 @@ export const clock = seconds => {
 export const count = n => Number(n).toLocaleString();
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 let names = new Map();
-export const setNames = labels => { names = new Map(Object.entries(labels)); };
+export function setNames(labels) {
+  // A local alias is editable. Distinguish machines with the same name
+  // wherever the user chooses a target or confirms removing a pairing.
+  names = new Map(Object.entries(labels));
+  const counts = new Map([['this computer',1]]);
+  for (const label of names.values()) {
+    const key = label.toLowerCase();
+    counts.set(key,(counts.get(key) || 0)+1);
+  }
+  for (const [id,label] of names) {
+    if (counts.get(label.toLowerCase()) > 1) names.set(id,`${label} (${uuid.test(id) ? id.slice(0,8) : id})`);
+  }
+}
 export const workerName = key => key === 'local' ? 'This computer' :
   names.get(key) || (uuid.test(key) ? 'Worker '+key.slice(0,8) : key);
+export function eventText(message) {
+  // Reports keep the stable ID. Resolve it at display time, just like Matrix
+  // and Timing, so a rename updates earlier events too.
+  if (message.startsWith('Selected ')) {
+    const ids = message.slice('Selected '.length).split(', ');
+    return 'Selected '+ids.map(id=>id === 'local' ? 'this computer' : workerName(id)).join(', ');
+  }
+  return message.replace(/^(.+?)(?= (?:verified segment |failed segment |is busy ·|unavailable ·|excluded ·))/,workerName);
+}
 export const ratio = (done,total) => total > 0 ? Math.min(100,Math.floor(100*done/total)) : 0;
 export const track = (percent, kind = '') =>
   `<div class="track ${kind}" aria-hidden="true"><span style="width:${percent}%"></span></div>`;
@@ -71,10 +100,21 @@ export function notify(message) {
   timer = setTimeout(() => { node.hidden = true; }, 3600);
 }
 
+// The launch key also works in memory when the browser blocks web storage.
+// Never put it in history state or query parameters.
+export function tabValue(key) {
+  try { return sessionStorage.getItem(key); } catch { return null; }
+}
+export function saveTabValue(key, value) {
+  try {
+    if (value == null) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key,value);
+  } catch { /* A private launcher can reconnect the next document. */ }
+}
 const initial = location.hash.slice(1);
 if (location.hash) history.replaceState(null,'',location.pathname);
-const session = /^[0-9a-f]{32}$/.test(initial) ? initial : sessionStorage.getItem('session');
-if (session) sessionStorage.setItem('session', session);
+const session = /^[0-9a-f]{32}$/.test(initial) ? initial : tabValue('session');
+if (session) saveTabValue('session',session);
 const auth = {'X-Ferris-Session':session || ''};
 
 function failure(status, text) {

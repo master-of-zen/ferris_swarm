@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, HashSet},
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -6,16 +7,17 @@ use std::{
 
 use axum::{Json, extract::State, http::StatusCode};
 use ferris_swarm_domain::{
-    CapabilitiesResponse, ChunkExecutor, DiscoveredPeer, PROTOCOL_VERSION, PeerDiscovery,
-    PeerSource,
+    CapabilitiesResponse, ChunkExecutor, DiscoveredPeer, LocalMode, PROTOCOL_VERSION,
+    PeerDiscovery, PeerSource,
 };
 use ferris_swarm_transport::{ClientTimingConfig, HttpChunkExecutor};
 use ferris_swarm_worker::WorkerEngine;
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
-use super::{Api, App, Problem};
+use super::{Api, App, Problem, jobs::Job};
 use crate::{
     cli::Worker,
     commands::{pair, worker, workers},
@@ -92,6 +94,43 @@ pub async fn list(State(app): State<App>) -> Api<Json<Vec<Peer>>> {
 pub async fn saved(State(app): State<App>) -> Api<Json<Vec<String>>> {
     let records = pair::read(&app.config.client.peers_file)?.peers;
     Ok(Json(records.into_iter().map(|r| r.worker_id).collect()))
+}
+
+// A missing pairing is different from a temporary outage. Check the saved
+// identities once per batch, without contacting workers or exposing peer records.
+pub fn pairing_issues<'a>(
+    app: &App,
+    jobs: impl Iterator<Item = &'a Job>,
+) -> BTreeMap<Uuid, &'static str> {
+    let mut remote = jobs
+        .filter(|job| job.settings.mode == LocalMode::Off)
+        .peekable();
+    if remote.peek().is_none() {
+        return BTreeMap::new();
+    }
+    let saved = pair::read(&app.config.client.peers_file).map(|records| {
+        records
+            .peers
+            .into_iter()
+            .map(|r| r.worker_id)
+            .collect::<HashSet<_>>()
+    });
+    let mut issues = BTreeMap::new();
+    for job in remote {
+        let selected = &job.settings.workers;
+        let reason = match &saved {
+            Err(_) => "The saved worker list could not be read. Check Workers or edit this job.",
+            Ok(ids) if ids.is_empty() => {
+                "No paired workers. Pair a worker or edit this job to use this computer."
+            },
+            Ok(ids) if !selected.is_empty() && selected.iter().all(|id| !ids.contains(id)) => {
+                "The selected workers are no longer paired. Choose another worker or this computer."
+            },
+            _ => continue,
+        };
+        issues.insert(job.id, reason);
+    }
+    issues
 }
 
 #[derive(Deserialize)]

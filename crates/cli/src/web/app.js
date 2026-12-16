@@ -1,4 +1,4 @@
-import {$, api, download, icon, inProgress, notify, setNames} from './ui.js';
+import {$, api, download, icon, inProgress, notify, readyToStart, saveTabValue, setNames, tabValue, workerName} from './ui.js';
 import * as views from './views.js';
 import {forms} from './forms.js';
 
@@ -6,23 +6,34 @@ const main = $('#main');
 const modal = $('#modal');
 const nav = $('nav');
 const banner = $('#alert');
+const retry = $('#reconnect');
 const status = $('#connection');
 const quit = $('[data-act=quit]');
 const theme = $('[data-act=theme]');
 const darkMode = matchMedia('(prefers-color-scheme: dark)');
-let saved = {};
-try { saved = JSON.parse(sessionStorage.getItem('workspace')) || {}; } catch { /* default view */ }
+function locationState(saved = {}) {
+  const jobId = id => typeof id === 'string' ? id : '';
+  return {
+    page: Object.hasOwn(views.pages,saved.page) ? saved.page : 'queue',
+    finished:saved.finished === true, expanded:jobId(saved.expanded),
+    timingId:jobId(saved.timingId), eventId:jobId(saved.eventId), issues:saved.issues === true
+  };
+}
+const saved = history.state?.workspace || {};
 const view = {
-  page: Object.hasOwn(views.pages,saved.page) ? saved.page : 'queue',
-  finished:saved.finished === true, expanded:saved.expanded || '',
-  scope:saved.scope || '', issues:saved.issues === true,
+  ...locationState(saved),
   peers:null, probing:false, peerError:''
 };
-let data, previous = '', closed = false;
+let data, previous = '', closed = false, disconnected = false, lastPosition = '';
 let nextPoll, nextWorkers, pollNumber = 0, probeNumber = 0;
-let appearance = sessionStorage.getItem('appearance') || '';
+let appearance = tabValue('appearance') || '';
 const dialogs = forms(()=>data, changed);
 const busy = new Set();
+let tabs;
+try {
+  tabs = new BroadcastChannel('ferris-swarm');
+  tabs.onmessage = e => { if (e.data === 'stopped') endSession(); };
+} catch { /* Storage restrictions may also disable cross-tab messages. */ }
 
 function applyTheme() {
   const dark = appearance ? appearance === 'dark' : darkMode.matches;
@@ -32,12 +43,36 @@ function applyTheme() {
   theme.setAttribute('aria-label',theme.title);
 }
 
-function go(page, scope = '') {
+// Keep a navigation entry per view. Filters and live status update the same
+// entry so Back never steps through polls, and the URL stays free of job data.
+function remember(push = false) {
+  const workspace = {...locationState(view), pending:data.jobs.some(j=>j.status !== 'finished')};
+  const position = JSON.stringify(workspace);
+  if (!push && position === lastPosition) return;
+  if (push) history.pushState({workspace},'');
+  else history.replaceState({workspace},'');
+  lastPosition = position;
+}
+
+function reconcileSelection() {
+  for (const key of ['expanded','timingId','eventId']) {
+    if (view[key] && !data.jobs.some(j=>j.id===view[key])) view[key] = '';
+  }
+  const expanded = data.jobs.find(j=>j.id===view.expanded);
+  if (expanded) view.finished = expanded.status === 'finished';
+  if (!data.jobs.length) view.finished = false;
+}
+
+function go(page, scope) {
   const focused = view.page;
   view.page = page;
-  view.scope = scope;
-  if (page === 'events') view.issues = false;
-  if (page === 'workers') probe();
+  if (scope && page === 'timing') view.timingId = scope;
+  if (scope && page === 'events') {
+    view.eventId = scope;
+    view.issues = false;
+  }
+  if (page !== focused) remember(true);
+  if (page === 'workers') probe(true);
   else {
     ++probeNumber;
     clearTimeout(nextWorkers);
@@ -47,14 +82,37 @@ function go(page, scope = '') {
   if (page !== focused) scrollTo(0,0);
 }
 
+// A poll can replace the button that opened a dialog before the browser
+// restores focus. Keep a locator, and a nearby row if the job disappears.
+function focusReturn() {
+  const active = document.activeElement;
+  if (!main.contains(active)) return;
+  let selector;
+  if (active.dataset.act) {
+    selector = `[data-act="${CSS.escape(active.dataset.act)}"]`;
+    if (active.dataset.id != null) selector += `[data-id="${CSS.escape(active.dataset.id)}"]`;
+  } else if (active.id) selector = '#'+CSS.escape(active.id);
+  else if (active.matches('summary')) selector = `details[data-version="${CSS.escape(active.parentElement.dataset.version)}"] summary`;
+  if (!selector) return;
+  const row = active.closest('[data-job]');
+  const job = row?.dataset.job;
+  const index = row ? [...main.querySelectorAll('[data-job]')].indexOf(row) : -1;
+  return () => {
+    if (closed || modal.open || document.activeElement !== document.body) return;
+    const parent = job ? $(`[data-job="${CSS.escape(job)}"]`,main) : main;
+    let control = parent && $(selector,parent);
+    if (job && (!control || control.disabled)) {
+      const videos = main.querySelectorAll('[data-act=expand]');
+      control = (parent && $('[data-act=expand]',parent)) || videos[Math.min(index,videos.length-1)]
+        || $('[aria-pressed=true], [data-act=choose]',main);
+    }
+    control?.focus({preventScroll:true});
+  };
+}
+
 function draw(force = false) {
   if (!data || closed) return;
-  // Keep only navigation state here. Filenames, settings and credentials
-  // never need to be copied into the saved view.
-  const {page, finished, expanded, scope, issues} = view;
-  const pending = data.jobs.some(j=>j.status !== 'finished');
-  const position = JSON.stringify({page, finished, expanded, scope, issues, pending});
-  if (sessionStorage.getItem('workspace') !== position) sessionStorage.setItem('workspace',position);
+  remember();
   const active = document.activeElement;
   // A selection stays focused after the native menu closes. Keep showing
   // fresh receipts in that state without closing a menu still in use.
@@ -69,34 +127,41 @@ function draw(force = false) {
   previous = html;
   // Polling changes the workspace only. Preserve keyboard focus, scroll and
   // expanded details, and never rebuild the active dialog or its file input.
-  let selector;
-  if (active && main.contains(active)) {
-    if (active.dataset.act) selector = `[data-act="${CSS.escape(active.dataset.act)}"]${active.dataset.id == null ? '' : `[data-id="${CSS.escape(active.dataset.id)}"]`}`;
-    else if (active.id) selector = '#'+CSS.escape(active.id);
-    else if (active.matches('summary')) selector = `details[data-version="${CSS.escape(active.parentElement.dataset.version)}"] summary`;
-  }
+  const restore = focusReturn();
   const left = $('.table-box',main)?.scrollLeft || 0;
   const open = [...main.querySelectorAll('details[open]')].map(d=>d.dataset.version);
   main.innerHTML = html;
+  if (disconnected) {
+    for (const button of main.querySelectorAll('button[data-act]')) {
+      if (!['nav','expand','filter','inspect','timing','events'].includes(button.dataset.act)) button.disabled = true;
+    }
+  }
   const table = $('.table-box',main);
   if (table) table.scrollLeft = left;
   for (const details of main.querySelectorAll('details')) details.open = open.includes(details.dataset.version);
-  if (selector && !modal.open) $(selector,main)?.focus({preventScroll:true});
+  restore?.();
 }
 
 function changed(kind) {
+  if (closed) return;
   if (kind === 'added') {
     view.finished = false;
     view.expanded = '';
     if (view.page !== 'queue') go('queue');
   }
-  if (kind === 'workers') probe();
-  refresh();
+  if (kind === 'workers') probe(true);
+  return refresh();
 }
 
-async function probe() {
+async function probe(reset = false) {
   clearTimeout(nextWorkers);
-  if (closed || view.page !== 'workers') return;
+  if (closed || disconnected || view.page !== 'workers') return;
+  // A pairing or address may have changed while we were away. Only periodic
+  // updates keep the last results visible while the check is in flight.
+  if (reset) {
+    view.peers = null;
+    view.peerError = '';
+  }
   const version = ++probeNumber;
   view.probing = true;
   draw();
@@ -121,7 +186,40 @@ function connection(label, kind, error = '') {
   status.className = kind;
   status.title = label;
   banner.hidden = !error;
-  banner.textContent = error;
+  const message = $('[role=alert]',banner);
+  if (message.textContent !== error) message.textContent = error;
+  const lost = !closed && kind === 'lost';
+  if (lost !== disconnected) {
+    disconnected = lost;
+    retry.hidden = !lost;
+    quit.disabled = lost;
+    dialogs.setOffline(lost);
+    // Redraw from the last snapshot to disable stale actions. Keep the
+    // read-only views and unsent form values available during an outage.
+    draw(true);
+    if (!lost && view.page === 'workers') probe(true);
+  }
+}
+
+function endSession(locked = false) {
+  closed = true;
+  clearTimeout(nextPoll);
+  clearTimeout(nextWorkers);
+  ++probeNumber;
+  tabs?.close();
+  saveTabValue('session',null);
+  history.replaceState(null,'');
+  if (modal.open) modal.close();
+  nav.replaceChildren();
+  quit.hidden = true;
+  $('#tip').textContent = '';
+  $('#toast').hidden = true;
+  data = null;
+  document.title = locked ? 'Ferris Swarm' : 'Stopped · Ferris Swarm';
+  connection(locked ? 'Locked' : 'Stopped',locked ? 'lost' : '');
+  main.innerHTML = locked
+    ? `<div class="panel empty">${icon('computer',28)}<h1>Open Ferris Swarm from your applications</h1><p>Use the private launcher to connect this tab to your local dashboard.</p></div>`
+    : '<div class="panel empty"><h1>Ferris Swarm has stopped</h1><p>You can close this tab. Reopen the app from your applications to return to the queue.</p></div>';
 }
 
 async function refresh() {
@@ -132,22 +230,23 @@ async function refresh() {
     const current = await api('state');
     if (closed || version !== pollNumber) return;
     const first = !data;
-    for (const job of current.jobs) job.label ||= job.name;
+    for (const job of current.jobs) {
+      job.label ||= job.name;
+      job.workerIssue = current.worker_issues[job.id];
+    }
     const unfinished = new Set(data?.jobs.filter(j=>j.status !== 'finished').map(j=>j.id));
     const completed = current.jobs.filter(job => job.status === 'finished' && unfinished.has(job.id));
     const removedLast = data?.jobs.some(j => j.status === 'finished') && !current.jobs.some(j => j.status === 'finished');
     data = current;
     document.title = views.tabTitle(data.jobs);
     setNames(data.names);
-    if (view.scope && !data.jobs.some(j => j.id === view.scope)) view.scope = '';
-    if (view.expanded && !data.jobs.some(j => j.id === view.expanded)) view.expanded = '';
     if (completed.length && !modal.open) notify('Ready to download · '+completed[0].label);
     // Follow the last completion, including a job that finished during reload.
     // Keep an explicitly selected empty queue when nothing has changed.
     const follow = completed.length || (first && (!saved.page || saved.pending));
     if (!data.jobs.length || removedLast) view.finished = false;
     else if (follow && data.jobs.every(j=>j.status === 'finished')) view.finished = true;
-    else if (view.expanded && data.jobs.find(job => job.id === view.expanded)?.status === 'finished') view.finished = true;
+    reconcileSelection();
     connection('Connected','live',data.error || '');
     if (first) {
       nav.innerHTML = Object.entries(views.pages).map(([id,name]) =>
@@ -161,14 +260,11 @@ async function refresh() {
   } catch (error) {
     if (closed || version !== pollNumber) return;
     if (error.status === 403) {
-      closed = true;
-      document.title = 'Ferris Swarm';
-      connection('Locked','lost');
-      main.innerHTML = `<div class="panel empty">${icon('computer',28)}<h2>Open Ferris Swarm from your applications</h2><p>Use the private launcher to connect this tab to your local dashboard.</p></div>`;
+      endSession(true);
     } else {
       console.warn('Dashboard unavailable',error.message);
       document.title = 'Reconnecting · Ferris Swarm';
-      connection('Reconnecting','lost','Connection lost. Showing the last update while reconnecting.');
+      connection('Reconnecting','lost','Connection lost. Retrying automatically. If Ferris Swarm stopped, reopen it from your applications.');
       if (!data) main.innerHTML = '<div class="panel empty"><h2>Waiting for Ferris Swarm</h2><p>Reopen the app from your applications if the service has stopped.</p></div>';
     }
   } finally {
@@ -177,6 +273,8 @@ async function refresh() {
     }
   }
 }
+
+retry.addEventListener('click',refresh);
 
 function reveal(id) {
   view.finished = data.jobs.find(j=>j.id===id)?.status==='finished';
@@ -193,7 +291,7 @@ async function command(job, action) {
 }
 
 async function startReady() {
-  const ready = data.jobs.filter(j=>j.status==='ready');
+  const ready = data.jobs.filter(readyToStart);
   let started = 0, failure;
   for (const job of ready) {
     try {
@@ -218,6 +316,7 @@ async function handle(act,id) {
     case 'inspect': reveal(id); break;
     case 'timing': case 'events': go(act,id); break;
     case 'add': dialogs.add(); break;
+    case 'reuse': if (job) dialogs.add([],job); break;
     case 'choose': dialogs.choose(); break;
     case 'edit': if (job) dialogs.edit(job); break;
     case 'download': download(id); break;
@@ -236,7 +335,7 @@ async function handle(act,id) {
           notify('Job removed.');
         });
       break;
-    case 'refresh': await probe(); break;
+    case 'refresh': await probe(true); break;
     case 'cpu-slots': dialogs.cpuSlots(); break;
     case 'share': dialogs.share(); break;
     case 'pair': dialogs.pair(id); break;
@@ -246,15 +345,15 @@ async function handle(act,id) {
       dialogs.confirm('Stop this worker?','Connected clients will lose their current attempts on this worker. Saved pairings are kept.',
         'Stop worker',async () => {
           await api('share','DELETE');
-          changed('workers');
+          await changed('workers');
           notify('Worker stopped.');
         });
       break;
     case 'forget':
-      dialogs.confirm('Forget this worker?',`Remove the saved connection to “${id}” from this computer? Running jobs may still finish. You will need a pairing code to reconnect.`,
+      dialogs.confirm('Forget this worker?',`Remove the saved connection to “${workerName(id)}” from this computer? Running jobs may still finish. You will need a pairing code to reconnect.`,
         'Forget worker',async () => {
           await api('workers/forget','POST',{id});
-          changed('workers');
+          await changed('workers');
           notify('Pairing removed from this computer.');
         });
       break;
@@ -262,18 +361,8 @@ async function handle(act,id) {
       dialogs.confirm('Quit Ferris Swarm?','Pause active encodes, keep saved segments, and stop the dashboard and any worker started here. Close just the tab to leave them running.',
         'Quit Ferris Swarm',async () => {
           await api('quit','POST');
-          closed = true;
-          document.title = 'Stopped · Ferris Swarm';
-          clearTimeout(nextPoll);
-          clearTimeout(nextWorkers);
-          sessionStorage.removeItem('session');
-          sessionStorage.removeItem('workspace');
-          connection('Stopped','');
-          $('#tip').textContent = '';
-          nav.replaceChildren();
-          quit.hidden = true;
-          data = null;
-          main.innerHTML = '<div class="panel empty"><h2>Ferris Swarm has stopped</h2><p>You can close this tab. Reopen the app from your applications to return to the queue.</p></div>';
+          tabs?.postMessage('stopped');
+          endSession();
         });
       break;
   }
@@ -286,21 +375,34 @@ document.addEventListener('click',async e => {
   const {act,id=''} = target.dataset;
   if (act === 'theme') {
     appearance = document.documentElement.style.colorScheme === 'dark' ? 'light':'dark';
-    sessionStorage.setItem('appearance',appearance);
+    saveTabValue('appearance',appearance);
     applyTheme();
     return;
   }
   const key = act+':'+id;
   if (!data || closed || busy.has(key)) return;
   busy.add(key);
-  try { await handle(act,id); }
-  catch (err) { notify(err.message); refresh(); }
+  const restore = focusReturn();
+  try {
+    await handle(act,id);
+    if (restore && modal.open) modal.addEventListener('close',restore,{once:true});
+  } catch (err) { notify(err.message); refresh(); }
   finally { busy.delete(key); }
 });
 main.addEventListener('change',e => {
-  if (e.target.id === 'scope') view.scope = e.target.value;
+  if (e.target.id === 'scope') {
+    if (view.page === 'timing') view.timingId = e.target.value;
+    if (view.page === 'events') view.eventId = e.target.value;
+  }
   if (e.target.id === 'issues') view.issues = e.target.checked;
   draw(true);
+});
+window.addEventListener('popstate',e => {
+  if (!data || closed || !e.state?.workspace) return;
+  Object.assign(view,locationState(e.state.workspace));
+  lastPosition = JSON.stringify(e.state.workspace);
+  reconcileSelection();
+  go(view.page);
 });
 document.addEventListener('visibilitychange',() => { if (!document.hidden) refresh(); });
 // A successful attachment goes straight to the browser download manager.

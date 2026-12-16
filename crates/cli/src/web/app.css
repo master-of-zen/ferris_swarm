@@ -44,7 +44,6 @@ button,input,textarea,select {font:inherit;color:inherit;min-width:0}
 select,button,summary,input[type=checkbox] {cursor:pointer}
 button {border:0;background:none;padding:0;display:inline-flex;align-items:center;justify-content:center;gap:7px;font-weight:560;font-size:13px;line-height:1.25;white-space:nowrap}
 button:disabled {opacity:.46; cursor:default}
-button:not(:disabled) {transition:background-color .12s,color .12s}
 button:active:not(:disabled) {transform:translateY(1px)}
 .square,.btn,.step {border-radius:8px}
 .square {width:33px;height:33px;flex:none;color:var(--muted)}
@@ -233,7 +232,7 @@ input:disabled,select:disabled,textarea:disabled {opacity:.65}
 input {accent-color:var(--fill)}
 input[type=checkbox] {width:16px;height:16px;flex:none;margin:0}
 .check {font-size:13px;display:flex;align-items:center;gap:9px;overflow-wrap:anywhere}
-.pick-zone {padding:22px 14px;border:1.5px dashed var(--edge);border-radius:11px;display:grid;justify-items:center;align-content:center;gap:6px;background:var(--quiet);text-align:center;min-height:125px}
+.pick-zone {width:100%;padding:22px 14px;border:1.5px dashed var(--edge);border-radius:11px;display:grid;justify-items:center;align-content:center;gap:6px;background:var(--quiet);text-align:center;min-height:125px}
 .pick-zone:hover,.pick-zone.dragover {background:var(--warm);border-color:var(--brand)}
 .pick-zone svg {color:var(--brand);margin-bottom:4px}
 .form-label {display:flex;align-items:center;justify-content:space-between;gap:10px}
@@ -242,7 +241,7 @@ input[type=checkbox] {width:16px;height:16px;flex:none;margin:0}
 .file+.file {border-top:1px solid var(--line)}
 .file .track {margin-top:6px}
 .selected-workers {padding:12px 14px;border-radius:9px;background:var(--quiet);max-height:200px;overflow:auto}
-#dialog-error {margin:6px 16px 12px;font-size:13px;flex-shrink:0;max-height:25dvh;overflow:auto;white-space:pre-line}
+#dialog-error,#dialog-offline {margin:6px 16px 12px;font-size:13px;flex-shrink:0;max-height:25dvh;overflow:auto;white-space:pre-line}
 #reporting {display:grid;grid-template-columns:minmax(0,1fr);gap:12px;padding:24px;font-size:13px}
 .notice.review {background:var(--quiet);color:var(--ink)}
 /* Compact screens */
@@ -350,7 +349,6 @@ input[type=checkbox] {width:16px;height:16px;flex:none;margin:0}
   .dialog-actions .btn svg {display:none}
   .timeline {padding-inline:12px}
 }
-@media(prefers-reduced-motion:reduce){*{transition:none!important}}
 
 @media(max-width:760px) {
   .table-box table,.table-box tbody {display:block}

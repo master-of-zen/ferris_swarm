@@ -133,7 +133,7 @@ impl Status {
         matches!(self, Self::Running | Self::Pausing | Self::Canceling)
     }
 
-    fn startable(self) -> bool {
+    pub fn startable(self) -> bool {
         matches!(
             self,
             Self::Ready | Self::Paused | Self::Failed | Self::Canceled
@@ -623,14 +623,30 @@ fn finish(app: &App, id: Uuid, result: Result<()>) -> bool {
 
 fn start_jobs(app: &App, tasks: &mut JoinSet<()>) {
     let mut queue = app.queue.lock().unwrap();
-    let available = queue.limit.saturating_sub(queue.running());
-    for job in queue
-        .jobs
-        .iter_mut()
-        .filter(|j| j.status == Status::Queued)
-        .take(available)
-    {
+    let mut available = queue.limit.saturating_sub(queue.running());
+    if available == 0 {
+        return;
+    }
+    // Pairings can change while waiting behind another job. Do not start the
+    // encoder or consume a slot when no selected identity is still available.
+    let issues = super::workers::pairing_issues(
+        app,
+        queue.jobs.iter().filter(|job| job.status == Status::Queued),
+    );
+    for job in queue.jobs.iter_mut().filter(|j| j.status == Status::Queued) {
+        if available == 0 {
+            break;
+        }
         let id = job.id;
+        if let Some(&reason) = issues.get(&id) {
+            job.status = Status::Failed;
+            job.error = Some(reason.into());
+            job.report.note(reason, true);
+            if let Err(error) = job.save(&app.job_dir(id)) {
+                job.error = Some(format!("Unable to save the job ({error})."));
+            }
+            continue;
+        }
         let token = app.cancel.child_token();
         job.cancel = Some(token.clone());
         job.status = Status::Running;
@@ -646,6 +662,7 @@ fn start_jobs(app: &App, tasks: &mut JoinSet<()>) {
             continue;
         }
         let target = app.clone();
+        available -= 1;
         tasks.spawn(async move {
             use futures::FutureExt;
             let result = std::panic::AssertUnwindSafe(execute(&target, spec, token))

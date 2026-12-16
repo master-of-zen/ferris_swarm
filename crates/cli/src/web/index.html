@@ -28,7 +28,10 @@
     </div>
   </header>
   <div class="shell">
-    <div id="alert" role="alert" hidden></div>
+    <div id="alert" class="between" hidden>
+      <span role="alert"></span>
+      <button id="reconnect" type="button" class="btn small" hidden>Retry connection</button>
+    </div>
     <div id="toast" role="status" aria-live="polite" hidden></div>
     <main id="main" aria-label="Workspace content">
       <div class="loading">Connecting to Ferris Swarm…</div>

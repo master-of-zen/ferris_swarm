@@ -1,10 +1,9 @@
-import {$, api, esc, notify, icon, square, option, bytes, codecs, modes, upload, workerName, inProgress} from './ui.js';
+import {$, api, esc, notify, icon, square, option, bytes, codecs, modes, upload, workerName, inProgress, presetLabel} from './ui.js';
 
 const modal = $('#modal');
 const picker = $('#picker');
 const submit = (text, name = 'ok', mark = '', style = 'primary') =>
   `<button type="submit" class="btn ${style}" value="${name}">${icon(mark)}${text}</button>`;
-const presets = ['Ultrafast','Superfast','Very fast','Faster','Fast','Medium','Slow','Slower','Very slow','Placebo'];
 const hints = {
   only:'Video stays on this computer. No remote workers are contacted.',
   auto:'Use compatible paired workers first. Encode here if none are ready.',
@@ -13,7 +12,15 @@ const hints = {
 };
 
 export function forms(state, changed) {
-  let files = [], busy = false, uploading = null, dialogType = '';
+  let files = [], busy = false, uploading = null, dialogType = '', offline = false;
+  function setOffline(value) {
+    const reconnecting = offline && !value;
+    offline = value;
+    if (!modal.open) return;
+    $('#dialog-offline',modal).hidden = !offline;
+    for (const button of modal.querySelectorAll('[type=submit]')) button.disabled = busy || offline;
+    if (reconnecting) $('[name=mode]',modal)?.onchange();
+  }
   const cancel = () => {
     if (uploading) uploading.abort();
     else if (!busy) modal.close();
@@ -38,6 +45,7 @@ export function forms(state, changed) {
       <div class="stack dialog-body">${body}</div>
       ${type === 'add' ? '<div id="reporting" role="status" hidden></div>' : ''}
       <div id="dialog-error" role="alert" class="notice" tabindex="-1" hidden></div>
+      <div id="dialog-offline" role="alert" class="notice" hidden>Connection lost. Retrying automatically. If the app stopped, reopen Ferris Swarm. <button type="button" class="link" data-act="retry">Retry now</button></div>
       <div class="dialog-actions">
         <button type="button" class="btn left" data-act="dismiss">${onSubmit ? 'Cancel':'Close'}</button>${buttons}
       </div></form>`;
@@ -50,7 +58,7 @@ export function forms(state, changed) {
       base.inert = value;
       base.hidden = value && type === 'add';
       for (const b of form.querySelectorAll('button[type=submit]')) {
-        b.disabled = value;
+        b.disabled = value || offline;
         b.hidden = value && type === 'add';
         if (value) b.dataset.label = b.innerHTML;
         if (!value && b.dataset.label) b.innerHTML = b.dataset.label;
@@ -61,7 +69,7 @@ export function forms(state, changed) {
     };
     form.onsubmit = async e => {
       e.preventDefault();
-      if (busy || !onSubmit) return;
+      if (busy || offline || !onSubmit) return;
       error.hidden = true;
       const values = new FormData(form);
       lock(true);
@@ -79,6 +87,7 @@ export function forms(state, changed) {
       }
     };
     modal.showModal();
+    setOffline(offline);
   }
 
   function confirm(title, text, label, action, destructive = true) {
@@ -123,7 +132,7 @@ export function forms(state, changed) {
         ${review ? '' : format}
         <label class="field">Encoder options
           <textarea name="options" rows="2" spellcheck="false" placeholder="One key=value per line">${esc(settings.options?.join('\n') || '')}</textarea>
-          <small>Optional. Only supported settings for the chosen encoder are accepted.</small>
+          <small id="options-note"></small>
         </label>
       </div>
     </details>`;
@@ -140,14 +149,13 @@ export function forms(state, changed) {
     function selectedCodec(value,pixfmt) {
       const spec = codecs[codec.value];
       const x = codec.value.startsWith('x');
-      const labels = Array.from({length:spec.max+1},(_,i) => {
-        const suffix = x ? presets[i] : i===0?'Slowest':i===spec.max?'Fastest':i===spec.preset?'Default':'';
-        return option(i,i+(suffix?' · '+suffix:''), value);
-      });
+      const labels = Array.from({length:spec.max+1},(_,i) => option(i,presetLabel(codec.value,i),value));
       preset.innerHTML = labels.join('');
       crf.max = x ? 51 : 63;
       crf.step = x ? 0.1 : 1;
       $('#speed-note').textContent = x ? 'Lower is faster' : 'Higher is faster';
+      const example = x ? 'keyint=48' : codec.value === 'svt-av1' ? 'film-grain=8' : 'tune=ssim';
+      $('#options-note').textContent = `Optional. Enter one setting per line, such as ${example} for ${spec.name}.`;
       let available = ['yuv420p','yuv420p10le'];
       if (codec.value !== 'svt-av1') available.push('yuv422p10le','yuv444p10le');
       // Match the chroma alignment checks in EncodeSpec::validate_dimensions.
@@ -195,7 +203,8 @@ export function forms(state, changed) {
       } catch (err) {
         fetched = false;
         if (!targets.hidden) mode.setCustomValidity('Worker list unavailable. Choose this computer or try again.');
-        targets.textContent = err.message;
+        targets.innerHTML = `<p class="wrap">Could not load saved workers. ${esc(err.message)}</p><button type="button" class="link">Retry worker list</button>`;
+        $('button',targets).onclick = updateMode;
       } finally {
         loading = false;
       }
@@ -271,14 +280,14 @@ export function forms(state, changed) {
         throw new Error(summary + failures.join('\n'));
       }
       if (review) notify(review === 1 ? 'One video needs settings. Your upload is saved.' : review+' videos need settings. Your uploads are saved.');
-      else notify(start ? 'Videos submitted for encoding.' : 'Added to the queue. Select Start when ready.');
+      else notify(start ? (added === 1 ? 'Video submitted for encoding.' : 'Videos submitted for encoding.') : 'Added to the queue.');
     } finally {
       uploading = null;
       report.hidden = true;
     }
   }
 
-  function add(incoming = []) {
+  function add(incoming = [], template = null) {
     if (modal.open) {
       if (!busy && dialogType === 'add') {
         files.push(...incoming);
@@ -287,17 +296,19 @@ export function forms(state, changed) {
       return;
     }
     const data = state();
-    if (!data) return;
+    if (!data || offline) return;
     files = [...incoming];
-    const settings = {...data.defaults, mode:'only',options:[],workers:[]};
+    // A new video never inherits consent to send segments to another computer.
+    const settings = {options:[],...(template?.settings || data.defaults),mode:'only',workers:[]};
     const versions = data.local?.capabilities.encoder_versions || {};
-    if (!(settings.codec in versions) && Object.keys(versions).length) {
+    if (!template && !(settings.codec in versions) && Object.keys(versions).length) {
       settings.codec = Object.keys(versions)[0];
       settings.preset = codecs[settings.codec].preset;
       settings.crf = 28;
     }
+    const copied = template ? `<div class="notice review wrap">Using encoder settings from “${esc(template.label)}”. Choose new videos below. Worker selection starts with this computer only.</div>` : '';
     show('add','Add videos',
-      `<div id="selection"></div>${settingsForm(settings)}
+      `${copied}<div id="selection"></div>${settingsForm(settings)}
       <p class="hint">One MKV per video. Temporary copies are removed after a successful encode.</p>`,
       submit('Add to queue','queue','','')+submit('Start encoding','run','play'),
       (form, action) => send(form,action === 'run'));
@@ -318,14 +329,14 @@ export function forms(state, changed) {
         await api('jobs/'+job.id,'POST',{
           action:'configure',settings:settingsFrom(values,start),restart:values.has('restart'),start
         },{revision:job.revision});
-        changed();
-        notify(start ? 'Settings saved and video queued.' : 'Settings saved. Choose Start to encode.');
+        await changed();
+        notify(start ? 'Settings saved and video queued.' : 'Settings saved.');
       });
     bindSettings(job.settings,job.video);
   }
 
   function pair(endpoint) {
-    show('pair','Pair worker',`<p>On the other computer, open Workers, start a worker and select Copy pairing code. Keep this code private.</p>
+    show('pair','Pair worker',`<p>On the other computer, open Workers and choose Start worker. Select <strong>Allow other computers to connect</strong>, then start the worker and copy its private pairing code.</p>
       <label class="field">Pairing code
         <input name="code" type="password" required autofocus autocomplete="off" spellcheck="false" placeholder="Paste the private code">
       </label>
@@ -334,7 +345,7 @@ export function forms(state, changed) {
         <small>Leave blank to use the address in the code.</small>
       </label>`, submit('Pair worker','ok','connect'), async f => {
         await api('workers','POST',{code:f.get('code').trim(), endpoint:f.get('endpoint').trim() || null});
-        changed('workers');
+        await changed('workers');
         notify('Worker verified and paired.');
       });
   }
@@ -348,7 +359,7 @@ export function forms(state, changed) {
         <small>This name stays on this computer. Leave it blank to use the worker ID.</small>
       </label>`,submit('Save name'),async values => {
         await api('workers/name','POST',{id,name:values.get('name')});
-        changed();
+        await changed();
         notify('Worker name saved.');
       });
   }
@@ -367,7 +378,7 @@ export function forms(state, changed) {
       <p class="hint">The queue’s concurrent job limit controls how many videos can run together. This limit controls the total number of segments.</p>`,
       submit('Save CPU limit'), async f => {
         await api('cpu-slots','POST',{slots:f.has('reset') ? null : Number(f.get('slots'))});
-        changed();
+        await changed();
         notify('CPU limit updated.');
       });
     const reset = $('[name="reset"]',modal);
@@ -384,8 +395,8 @@ export function forms(state, changed) {
       <label class="check"><input name="lan" type="checkbox">Allow other computers to connect</label>
       <p id="network-hint"></p>`,submit('Start worker','ok','play'), async f => {
         await api('share','POST',{lan:f.has('lan'),slots:Number(f.get('slots')),port:Number(f.get('port'))});
-        changed('workers');
-        notify('Worker started. Copy the pairing code to connect another client.');
+        await changed('workers');
+        notify(f.has('lan') ? 'Worker started. Copy the pairing code to connect another computer.' : 'Worker started for this computer only.');
       });
     const lan = $('[name="lan"]',modal);
     lan.onchange = () => {
@@ -424,6 +435,7 @@ export function forms(state, changed) {
     const button = e.target.closest('button[data-act]');
     if (!button) return;
     const {act,id} = button.dataset;
+    if (act === 'retry') changed();
     if (act === 'dismiss') cancel();
     if (busy) return;
     if (act === 'choose') picker.click();
@@ -455,5 +467,5 @@ export function forms(state, changed) {
     dragging(false);
     if (e.dataTransfer.files.length) add(e.dataTransfer.files);
   });
-  return {add, edit, confirm, cpuSlots, share, pair, copy, rename, choose:()=>picker.click()};
+  return {add, edit, confirm, cpuSlots, share, pair, copy, rename, setOffline, choose:()=>picker.click()};
 }

@@ -318,7 +318,7 @@ async fn browser_jobs_validate_uploads_retry_failed_work_and_stream_only_their_o
             .success()
     );
     let mut web = Dashboard::start(home.path()).await;
-    let settings = json!({"codec":"x264","crf":24,"preset":0,"mode":"off"});
+    let settings = json!({"codec":"x264","crf":19.8,"preset":0,"mode":"off"});
     for (name, size, status) in [
         ("../input.mp4", 1, StatusCode::BAD_REQUEST),
         ("empty.mp4", 0, StatusCode::BAD_REQUEST),
@@ -369,6 +369,14 @@ async fn browser_jobs_validate_uploads_retry_failed_work_and_stream_only_their_o
     let download = format!("/download/{id}");
     let managed = home.path().join("library").join(id);
     assert_eq!(job["status"], "ready");
+    let snapshot = web.state().await;
+    assert_eq!(snapshot["jobs"][0]["settings"]["crf"], json!(19.8));
+    assert!(
+        snapshot["worker_issues"][id]
+            .as_str()
+            .unwrap()
+            .contains("No paired workers")
+    );
     assert!(managed.join("source.media").is_file());
     let request = |web: &Dashboard| {
         web.client
@@ -399,6 +407,7 @@ async fn browser_jobs_validate_uploads_retry_failed_work_and_stream_only_their_o
         .error_for_status()
         .unwrap();
     let failed = web.wait_for("failed").await;
+    assert!(failed["started"].is_null());
     assert!(failed["error"].as_str().unwrap().contains("paired workers"));
     let mut local = settings;
     local["mode"] = "only".into();

@@ -1,4 +1,4 @@
-use std::fs;
+use std::{collections::BTreeMap, fs};
 
 use axum::{
     Json, Router,
@@ -9,13 +9,14 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{MethodRouter, get, post},
 };
-use serde::Deserialize;
-use serde_json::{Value, json};
+use ferris_swarm_domain::{CapabilitiesResponse, Codec, PixelFormat};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
     Api, App, Problem, files,
-    jobs::{Action, Status, save_json, settings_message},
+    jobs::{Action, Job, Status, save_json, settings_message},
     workers,
 };
 
@@ -133,7 +134,31 @@ async fn boundary(State(app): State<App>, req: Request<Body>, next: Next) -> Res
     response
 }
 
-async fn snapshot(State(app): State<App>) -> Json<Value> {
+// Serialize settings directly. A serde_json::Value intermediate widens f32
+// quality values (19.8 becomes 19.799999237...), breaking the form's 0.1 step.
+#[derive(Serialize)]
+struct Snapshot {
+    version: &'static str,
+    jobs: Vec<Job>,
+    limit: usize,
+    share: Option<Value>,
+    worker_issues: BTreeMap<Uuid, &'static str>,
+    names: BTreeMap<String, String>,
+    local: Option<CapabilitiesResponse>,
+    error: Option<String>,
+    mdns: bool,
+    defaults: Defaults,
+}
+
+#[derive(Serialize)]
+struct Defaults {
+    codec: Codec,
+    crf: f32,
+    preset: u8,
+    pixel_format: Option<PixelFormat>,
+}
+
+async fn snapshot(State(app): State<App>) -> Json<Snapshot> {
     let share = app
         .sharing
         .lock()
@@ -145,19 +170,25 @@ async fn snapshot(State(app): State<App>) -> Json<Value> {
         (queue.jobs.clone(), queue.limit)
     };
     let media = &app.config.media;
-    Json(json!({
-        "version": env!("CARGO_PKG_VERSION"),
-        "jobs": jobs, "limit": limit, "share": share,
-        "names": *app.names.lock().unwrap(),
-        "local": app.local().map(|e| e.capabilities()),
-        "error": app.local_error,
-        "mdns": app.config.client.mdns,
-        "defaults": {
-            "codec": media.codec, "crf": media.crf,
-            "preset": media.preset.unwrap_or_else(|| media.codec.default_preset()),
-            "pixel_format": media.pixel_format,
+    let worker_issues =
+        workers::pairing_issues(&app, jobs.iter().filter(|job| job.status.startable()));
+    Json(Snapshot {
+        version: env!("CARGO_PKG_VERSION"),
+        jobs,
+        limit,
+        share,
+        worker_issues,
+        names: app.names.lock().unwrap().clone(),
+        local: app.local().map(|e| e.capabilities()),
+        error: app.local_error.clone(),
+        mdns: app.config.client.mdns,
+        defaults: Defaults {
+            codec: media.codec,
+            crf: media.crf,
+            preset: media.preset.unwrap_or_else(|| media.codec.default_preset()),
+            pixel_format: media.pixel_format,
         },
-    }))
+    })
 }
 
 // A form or confirmation can remain open while another tab changes this job.
