@@ -3,7 +3,7 @@ use std::{
     fs,
     path::Path,
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use reqwest::{Client, RequestBuilder, StatusCode, multipart};
@@ -280,6 +280,17 @@ async fn dashboard_has_a_private_ephemeral_session_and_persistent_queue_limit() 
     assert_eq!(fs::read_to_string(path).unwrap(), "different file");
 }
 
+// Leave the original intact so its size and modification time survive a restore.
+fn replace_with_same_size(path: &Path) {
+    let size = path.metadata().unwrap().len();
+    fs::rename(path, path.with_extension("held")).unwrap();
+    let replacement = fs::File::create(path).unwrap();
+    replacement.set_len(size).unwrap();
+    replacement
+        .set_modified(UNIX_EPOCH + Duration::from_secs(10))
+        .unwrap();
+}
+
 #[tokio::test]
 async fn browser_jobs_validate_uploads_retry_failed_work_and_stream_only_their_output() {
     let home = tempdir().unwrap();
@@ -370,6 +381,16 @@ async fn browser_jobs_validate_uploads_retry_failed_work_and_stream_only_their_o
         StatusCode::CONFLICT
     );
     let start = json!({"action":"start"});
+    let source = managed.join("source.media");
+    replace_with_same_size(&source);
+    assert_eq!(
+        web.post(&path).json(&start).send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let rejected = web.wait_for("failed").await;
+    assert!(rejected["started"].is_null());
+    assert!(rejected["error"].as_str().unwrap().contains("changed"));
+    fs::rename(source.with_extension("held"), &source).unwrap();
     web.post(&path)
         .json(&start)
         .send()
@@ -431,7 +452,38 @@ async fn browser_jobs_validate_uploads_retry_failed_work_and_stream_only_their_o
     assert_eq!(file.headers()["content-type"], "video/x-matroska");
     let content = file.bytes().await.unwrap();
     assert!(!content.is_empty());
-    assert_eq!(content, fs::read(managed.join("result.mkv")).unwrap());
+    let output = managed.join("result.mkv");
+    assert_eq!(content, fs::read(&output).unwrap());
+    replace_with_same_size(&output);
+    assert_eq!(
+        request(&web).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert!(
+        web.state().await["jobs"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("changed")
+    );
+    fs::rename(output.with_extension("held"), &output).unwrap();
+    assert_eq!(
+        request(&web).send().await.unwrap().bytes().await.unwrap(),
+        content
+    );
+    assert!(web.state().await["jobs"][0]["error"].is_null());
+    web.quit().await;
+    // A previously saved dashboard record has sizes but no stamps.
+    let record = managed.join("job.json");
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    for field in ["source_stamp", "output_stamp", "label"] {
+        legacy.as_object_mut().unwrap().remove(field);
+    }
+    fs::write(record, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let mut web = Dashboard::start(home.path()).await;
+    assert_eq!(
+        request(&web).send().await.unwrap().bytes().await.unwrap(),
+        content
+    );
     web.client
         .delete(web.url(&path))
         .header("x-ferris-session", &web.session)

@@ -2,6 +2,7 @@ import {$, esc, icon, btn, square, option, bytes, count, clock, workerName, rati
 
 export const pages = {queue:'Queue', workers:'Workers', matrix:'Matrix', timing:'Timing', events:'Events'};
 const stamps = {
+  needs_settings:['Review','alert'],
   ready:['Ready','play'], queued:['Queued','clock'], running:['Encoding','play'],
   pausing:['Pausing','pause'], paused:['Paused','pause'], canceling:['Stopping','stop'],
   canceled:['Canceled','close'], failed:['Failed','alert'], finished:['Finished','check'],
@@ -18,10 +19,10 @@ const link = (act, label, id = '') =>
 const empty = (mark, title, subtitle, action = '') =>
   `<div class="panel empty">${icon(mark,30)}<h2>${title}</h2><p>${subtitle}</p>${action}</div>`;
 const jobLink = job =>
-  `<button type="button" class="link title" data-act="inspect" data-id="${job.id}" title="${esc(job.name)}"><span class="truncate">${esc(job.name)}</span></button>`;
+  `<button type="button" class="link title" data-act="inspect" data-id="${job.id}" title="${esc(job.label)}"><span class="truncate">${esc(job.label)}</span></button>`;
 const scope = (jobs, selected, all = false) =>
   `<label class="row scope">File<select id="scope">${all ? option('','All videos',selected) : ''}
-  ${jobs.map(j => option(j.id,j.name,selected)).join('')}</select></label>`;
+  ${jobs.map(j => option(j.id,j.label,selected)).join('')}</select></label>`;
 const codecList = caps => !caps ? '' :
   `<div class="chips">${Object.keys(caps.capabilities.encoder_versions).map(c => `<span class="chip">${esc(codecs[c]?.name || c)}</span>`).join('')}</div>`;
 function slots(caps) {
@@ -58,7 +59,7 @@ function machine(data, compact) {
   return `<section class="panel inset stack">
     <div class="machine">
       <div class="chip-icon">${icon('computer',23)}</div>
-      <div class="grow"><h3>This computer ${caps ? '<span class="dot"></span>' : ''}</h3>
+      <div class="grow"><h2 class="subhead">This computer ${caps ? '<span class="dot"></span>' : ''}</h2>
         <div class="small dim">${details}</div>
       </div>
       ${caps ? slots(caps) : ''}${codecList(caps)}
@@ -69,19 +70,20 @@ function machine(data, compact) {
 }
 
 function actions(job) {
-  const {id,status,error} = job;
+  const {id,status} = job;
   const action = (act,label,mark,style = '') => btn(act,label,mark,id,'small '+style);
   const edit = square('edit','Edit settings','edit',id);
   const remove = square('remove','Remove job','remove',id,'danger');
   const cancel = square('cancel','Cancel job','stop',id,'danger');
   switch (status) {
+    case 'needs_settings': return action('edit','Fix settings','edit','primary') + remove;
     case 'ready': return action('start','Start','play','primary') + edit + remove;
     case 'running':
     case 'queued': return action('pause','Pause','pause') + cancel;
     case 'paused': return action('start','Resume','play') + edit + remove;
     case 'failed':
     case 'canceled': return action('start','Retry','refresh') + edit + remove;
-    case 'finished': return (error ? '' : action('download','Download','down')) + remove;
+    case 'finished': return action('download','Download','down') + remove;
     default: return '<span class="small dim">Saving…</span>';
   }
 }
@@ -106,9 +108,11 @@ function performance(job) {
 export function tabTitle(jobs) {
   const active = jobs.filter(inProgress);
   const failed = jobs.filter(j => j.status === 'failed').length;
+  const review = jobs.filter(j => j.status === 'needs_settings' || (j.status === 'finished' && j.error)).length;
   const label = active.length > 1 ? active.length+' active'
     : active.length ? performance(active[0]).pct+'% '+stamps[active[0].status][0]
     : failed ? failed+' failed'
+    : review ? review+' to review'
     : jobs.length && jobs.every(j=>j.status === 'finished') ? 'Finished' : '';
   return label ? label+' · Ferris Swarm' : 'Ferris Swarm';
 }
@@ -118,14 +122,16 @@ function inspector(job,metrics) {
   const active = Object.entries(r.active);
   const {elapsed,average,eta} = metrics;
   return `<div class="inspector stack">
-    <div><h3 class="wrap">${esc(job.name)}</h3>
+    <div><h2 class="subhead wrap">${esc(job.label)}</h2>
+      ${job.label !== job.name ? `<p class="dim small wrap">Original file · ${esc(job.name)}</p>` : ''}
       <p class="dim small">${esc(modes[s.mode])}${s.workers.length ? ' · '+esc(s.workers.map(workerName).join(', ')) : ''}</p></div>
     <div class="stats">
-      ${stat('Source',`${v.codec} · ${v.width}×${v.height}`)}
+      ${stat('Source',`${v.codec} · ${r.width || v.width}×${r.height || v.height}`)}
       ${stat('Output',`${codecs[s.codec].name} · CRF ${s.crf} · P${s.preset}`)}
       ${stat('Pixel format',r.format || s.pixel_format || v.format)}
       ${stat('Verified frames',`${count(r.verified_frames)} / ${r.frames ? count(r.frames):'—'}`)}
       ${stat('Segments',`${r.verified} / ${r.total ?? '—'}${r.reused ? ' · '+r.reused+' reused' : ''}`)}
+      ${r.saved ? stat('Pending recheck',count(r.saved)+' saved') : ''}
       ${job.started ? stat('Run time',clock(elapsed)) : ''}
       ${average ? stat('Run average',average.toFixed(1)+' fps') : ''}
       ${eta ? stat('Estimated time left',eta) : ''}
@@ -144,22 +150,24 @@ function jobRow(job, expanded) {
   const {report:r, settings:s, status} = job;
   const metrics = performance(job);
   const {speed,pct,eta,current} = metrics;
-  const detail = status === 'finished' ? bytes(job.output_bytes)
+  const detail = status === 'finished' ? (job.error ? 'Check output' : bytes(job.output_bytes))
+    : status === 'needs_settings' ? 'Upload saved'
+    : r.saved ? `${count(r.saved)} saved · ${status === 'running' ? 'Rechecking' : 'Recheck on resume'}`
     : status === 'running' && r.phase === 'Scanning scenes' && r.scanned ? `Scanned ${count(r.scanned)} / ${count(r.frames)}`
     : status === 'running' && r.phase !== 'Encoding' ? esc(r.phase)
     : r.frames ? `${count(r.verified_frames)} / ${count(r.frames)} verified` : '—';
   const duration = job.video.duration == null ? '' : ' · '+clock(job.video.duration);
   return `<article class="job" data-job="${job.id}">
     <div class="qrow">
-      <button type="button" data-act="expand" data-id="${job.id}" class="title" aria-expanded="${expanded}" title="${expanded ? 'Hide' : 'Show'} details · ${esc(job.name)}">
+      <button type="button" data-act="expand" data-id="${job.id}" class="title" aria-expanded="${expanded}" title="${expanded ? 'Hide' : 'Show'} details · ${esc(job.label)}">
         <span class="chip-icon">${icon('film',19)}</span>
-        <span class="grow"><span class="truncate">${esc(job.name)}</span><small>${bytes(job.bytes)}${duration}</small></span>
+        <span class="grow"><span class="truncate">${esc(job.label)}</span><small>${bytes(job.bytes)}${duration}</small></span>
         ${icon('chevron',14)}
       </button>
       <div class="format">${codecs[s.codec].name}<small>CRF ${s.crf} · P${s.preset}</small></div>
       <div class="status-wrap">${badge(status)}</div>
       <div class="progress">
-        <div class="meter" role="progressbar" aria-label="Encode progress for ${esc(job.name)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" title="Includes frames in active segments. Segments are verified before the video is combined.">
+        <div class="meter" role="progressbar" aria-label="Encode progress for ${esc(job.label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" title="Includes frames in active segments. Segments are verified before the video is combined.">
           ${track(pct,status === 'paused' ? 'held' : '')}<span class="mono">${pct}%</span>
         </div>
         <small>${detail}</small>
@@ -167,7 +175,7 @@ function jobRow(job, expanded) {
       <div class="speed mono">${speed ? speed.toFixed(1)+' fps' : '—'}<small>${eta ? 'ETA '+eta : speed && !current ? 'Run avg.' : ''}</small></div>
       <div class="opts row">${actions(job)}</div>
     </div>
-    ${job.error ? `<div class="qerror">${esc(job.error)}</div>` : ''}
+    ${job.error ? `<div class="qerror ${status === 'needs_settings' ? 'warn' : ''}">${esc(job.error)}</div>` : ''}
     ${expanded ? inspector(job,metrics) : ''}
   </article>`;
 }
@@ -241,7 +249,7 @@ export function workers(data,view) {
     <section class="panel inset sharing">
       <div class="chip-icon">${icon('server',22)}</div>
       <div>
-        <h3>${share ? 'Worker running on this computer' : 'Share this computer as a worker'}</h3>
+        <h2 class="subhead">${share ? 'Worker running on this computer' : 'Share this computer as a worker'}</h2>
         ${share ? `<p class="wrap mono">${esc(share.endpoint)} · ${share.lan ? 'Network' : 'Loopback only'} · ${share.caps.capacity.free_slots}/${share.caps.capacity.total_slots} shared slots free</p>
           <p class="wrap small">${esc(share.caps.capabilities.worker_id)}</p>` :
           '<p>Let paired clients send video segments here. Local encoding works while sharing is off.</p>'}

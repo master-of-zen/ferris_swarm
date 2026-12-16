@@ -133,7 +133,7 @@ pub async fn run(
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let authority = listener.local_addr()?.to_string();
     files::recover_staging(&root)?;
-    let queue = Mutex::new(jobs::Queue::load(&root)?);
+    let queue = Mutex::new(jobs::Queue::load(&root, &config)?);
     let names = fs::read(root.join("worker-names.json"))
         .ok()
         .and_then(|data| serde_json::from_slice(&data).ok())

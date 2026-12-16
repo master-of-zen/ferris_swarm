@@ -7,6 +7,8 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use ferris_swarm_domain::chunk::FileStamp;
+use ferris_swarm_media::probe::swaps_dimensions;
 use ferris_swarm_worker::pools::available_disk_bytes;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
@@ -16,7 +18,7 @@ use uuid::Uuid;
 
 use super::{
     Api, App, Problem,
-    jobs::{Job, OUTPUT, SOURCE, Settings, Status, Video},
+    jobs::{Job, OUTPUT, OUTPUT_CHANGED, SOURCE, Settings, Status, Video, settings_message},
 };
 
 const STAGING_PREFIX: &str = ".ferris-stage-";
@@ -89,7 +91,9 @@ impl Addition {
         if self.size == Some(0) {
             return Err(Problem::bad("This video is empty."));
         }
-        self.settings.validate(&app.config)?;
+        self.settings
+            .validate(&app.config, None)
+            .map_err(|err| Problem::bad(settings_message(&err)))?;
         Ok(())
     }
 }
@@ -133,7 +137,7 @@ async fn identify(path: &Path) -> Api<Video> {
             "-select_streams",
             "V:0",
             "-show_entries",
-            "stream=width,height,codec_name,pix_fmt:format=duration",
+            "stream=width,height,codec_name,pix_fmt:stream_side_data=rotation:format=duration",
             "-of",
             "json",
         ])
@@ -159,9 +163,15 @@ async fn identify(path: &Path) -> Api<Video> {
             .filter(|&size| size > 0)
             .ok_or_else(invalid)
     };
+    let (mut width, mut height) = (dimension("width")?, dimension("height")?);
+    if let Some(data) = stream["side_data_list"].as_array()
+        && swaps_dimensions(data)
+    {
+        std::mem::swap(&mut width, &mut height);
+    }
     Ok(Video {
-        width: dimension("width")?,
-        height: dimension("height")?,
+        width,
+        height,
         duration: data["format"]["duration"]
             .as_str()
             .and_then(|s| s.parse::<f64>().ok())
@@ -249,12 +259,27 @@ pub async fn upload(
     writer.get_ref().sync_all().await?;
     drop(writer);
     let video = identify(&path).await?;
-    let job = Job::new(options.name, size, video, options.settings, options.start);
+    let source = FileStamp::read(&path)?;
+    let mut job = Job::new(
+        options.name,
+        source,
+        video,
+        options.settings,
+        options.start,
+        &app.config,
+    );
+    let mut queue = app.queue.lock().unwrap();
+    let mut used = queue
+        .jobs
+        .iter()
+        .map(|j| j.output_stem().to_lowercase())
+        .collect();
+    job.assign_label(&mut used);
     job.save(&incoming)?;
     // The temporary directory cleans up partial uploads on disconnect. Publish
     // the new directory together with its record only after a successful probe.
     stdfs::rename(incoming, app.job_dir(job.id))?;
-    app.queue.lock().unwrap().jobs.push(job.clone());
+    queue.jobs.push(job.clone());
     app.wake.notify_one();
     Ok(Json(job))
 }
@@ -274,35 +299,41 @@ pub async fn download(
     if form.session != app.session {
         return Err(Problem::denied());
     }
-    let (name, expected) = {
-        let queue = app.queue.lock().unwrap();
+    let path = app.job_dir(id).join(OUTPUT);
+    let (name, stamp) = {
+        let mut queue = app.queue.lock().unwrap();
         let job = queue
             .jobs
-            .iter()
+            .iter_mut()
             .find(|j| j.id == id)
             .ok_or_else(Problem::missing)?;
         if job.status != Status::Finished {
             return Err(Problem::conflict("The video is not ready."));
         }
-        let stem = Path::new(&job.name)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("video");
+        let Some(stamp) = FileStamp::read(&path)
+            .ok()
+            .filter(|stamp| job.output_matches(*stamp))
+        else {
+            if job.error.as_deref() != Some(OUTPUT_CHANGED) {
+                job.error = Some(OUTPUT_CHANGED.into());
+                job.report.note(OUTPUT_CHANGED, true);
+            }
+            return Err(Problem::conflict(OUTPUT_CHANGED));
+        };
+        if job.error.as_deref() == Some(OUTPUT_CHANGED) {
+            job.error = None;
+            job.report.note("Saved output available again", false);
+        }
         (
-            format!("{}.{}.mkv", stem, job.settings.codec),
-            job.output_bytes,
+            format!("{}.{}.mkv", job.output_stem(), job.settings.codec),
+            stamp,
         )
     };
-    let path = app.job_dir(id).join(OUTPUT);
-    let meta = fs::symlink_metadata(&path)
-        .await
-        .map_err(|_| Problem::missing())?;
-    if !meta.is_file() || Some(meta.len()) != expected {
-        return Err(Problem::conflict(
-            "Saved video changed. Check the job before downloading.",
-        ));
-    }
     let file = fs::File::open(path).await?;
+    let meta = file.metadata().await?;
+    if !meta.is_file() || meta.len() != stamp.bytes || meta.modified()? != stamp.modified {
+        return Err(Problem::conflict(OUTPUT_CHANGED));
+    }
     let disposition = format!(
         "attachment; filename=\"ferris-swarm.mkv\"; filename*=UTF-8''{}",
         utf8_percent_encode(&name, NON_ALPHANUMERIC)

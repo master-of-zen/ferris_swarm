@@ -1,7 +1,8 @@
 //! The managed web library never uses a browser filename as a path.
-use std::{fs, io, path::Path, sync::Arc};
+use std::{collections::HashSet, fs, io, path::Path, sync::Arc};
 
-use ferris_swarm_domain::{Codec, DomainError, JobEvent, LocalMode, PixelFormat};
+use ferris_swarm_domain::{Codec, DomainError, JobEvent, LocalMode, PixelFormat, chunk::FileStamp};
+use ferris_swarm_scheduler::{ManifestStore, ResumePolicy};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -22,6 +23,9 @@ use crate::{
 pub const SOURCE: &str = "source.media";
 pub const OUTPUT: &str = "result.mkv";
 const RECORD: &str = "job.json";
+const SOURCE_CHANGED: &str =
+    "The upload is missing or changed. Restore it or add the original video again.";
+pub const OUTPUT_CHANGED: &str = "The saved MKV is missing or has changed. Restore the original output and try downloading again.";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -67,7 +71,7 @@ impl Settings {
         }
     }
 
-    pub fn validate(&self, config: &Config) -> Result<()> {
+    pub fn validate(&self, config: &Config, video: Option<&Video>) -> Result<()> {
         if self.mode == LocalMode::Only && !self.workers.is_empty() {
             return Err(invalid("Choose this computer or select a worker pool."));
         }
@@ -84,7 +88,18 @@ impl Settings {
         if self.options.iter().any(|opt| !opt.contains('=')) {
             return Err(invalid("Enter one encoder option per line as key=value."));
         }
-        encode::requested_spec(&self.config(config), &self.args(Path::new(""), false))?;
+        let mut spec =
+            encode::requested_spec(&self.config(config), &self.args(Path::new(""), false))?;
+        if let Some(video) = video {
+            if self.pixel_format.is_none() {
+                spec.pixel_format = video.format.parse().map_err(|_| invalid(format!(
+                    "Choose a new pixel format. This encoder cannot keep the source format ({}).",
+                    video.format
+                )))?;
+            }
+            spec.validate()?;
+            spec.validate_dimensions(video.width, video.height)?;
+        }
         Ok(())
     }
 }
@@ -101,6 +116,7 @@ pub struct Video {
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
+    NeedsSettings,
     Ready,
     Queued,
     Running,
@@ -128,12 +144,22 @@ impl Status {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Job {
     pub id: Uuid,
+    /// Incremented for user actions, independent of live progress updates.
+    #[serde(default)]
+    pub revision: u64,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub bytes: u64,
     pub video: Video,
     pub settings: Settings,
     pub status: Status,
     pub output_bytes: Option<u64>,
+    // Jobs created before these stamps were recorded still use a size check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_stamp: Option<FileStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_stamp: Option<FileStamp>,
     pub created: u64,
     pub started: Option<u64>,
     pub stopped: Option<u64>,
@@ -160,20 +186,45 @@ fn regular(path: &Path) -> Option<u64> {
 }
 
 impl Job {
-    pub fn new(name: String, bytes: u64, video: Video, settings: Settings, start: bool) -> Self {
+    pub fn new(
+        name: String,
+        source: FileStamp,
+        video: Video,
+        settings: Settings,
+        start: bool,
+        config: &Config,
+    ) -> Self {
         let mut report = Report::default();
         report.note("Video added", false);
+        // Keep the uploaded source when the chosen settings cannot encode it.
+        // A user can correct just this row in a batch without another upload.
+        let error = settings
+            .validate(config, Some(&video))
+            .err()
+            .map(|err| settings_message(&err));
+        let status = if let Some(reason) = &error {
+            report.note(reason.clone(), true);
+            Status::NeedsSettings
+        } else if start {
+            Status::Queued
+        } else {
+            Status::Ready
+        };
         Self {
             id: Uuid::new_v4(),
+            revision: 0,
             name,
-            bytes,
+            label: None,
+            bytes: source.bytes,
+            source_stamp: Some(source),
+            output_stamp: None,
             video,
             settings,
-            status: if start { Status::Queued } else { Status::Ready },
+            status,
             created: now(),
             started: None,
             stopped: None,
-            error: None,
+            error,
             output_bytes: None,
             report,
             fresh: false,
@@ -185,16 +236,93 @@ impl Job {
         save_json(&dir.join(RECORD), self)
     }
 
+    pub fn output_stem(&self) -> &str {
+        Path::new(self.label.as_ref().unwrap_or(&self.name))
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("video")
+    }
+
+    // The label is only for display and the suggested download filename.
+    // All disk paths still use the job ID. Keep the original name for details.
+    pub fn assign_label(&mut self, used: &mut HashSet<String>) {
+        let stem = self.output_stem();
+        if used.insert(stem.to_lowercase()) {
+            return;
+        }
+        let extension = Path::new(&self.name)
+            .extension()
+            .map(|ext| format!(".{}", ext.to_string_lossy()))
+            .unwrap_or_default();
+        for n in 2.. {
+            let numbered = format!("{stem} ({n})");
+            if used.insert(numbered.to_lowercase()) {
+                self.label = Some(format!("{numbered}{extension}"));
+                break;
+            }
+        }
+    }
+
+    fn source_matches(&self, dir: &Path) -> bool {
+        FileStamp::read(&dir.join(SOURCE)).is_ok_and(|current| {
+            current.bytes == self.bytes && self.source_stamp.is_none_or(|saved| saved == current)
+        })
+    }
+
+    pub fn output_matches(&self, current: FileStamp) -> bool {
+        Some(current.bytes) == self.output_bytes
+            && self.output_stamp.is_none_or(|saved| saved == current)
+    }
+
+    fn require_source(&mut self, dir: &Path) -> Result<()> {
+        if self.source_matches(dir) {
+            return Ok(());
+        }
+        // Keep the reason on this row, even when Start all advances to the next
+        // job. Recheck the filesystem on retry and on every app launch.
+        self.status = Status::Failed;
+        if self.error.as_deref() != Some(SOURCE_CHANGED) {
+            self.error = Some(SOURCE_CHANGED.into());
+            self.report.note(SOURCE_CHANGED, true);
+        }
+        Err(invalid(SOURCE_CHANGED))
+    }
+
     // A stopped app must not silently resume a remote transfer on the next launch.
-    fn recover(&mut self, dir: &Path) {
+    fn recover(&mut self, dir: &Path, config: &Config) {
         if self.status.active() || self.status == Status::Queued {
             self.report.stop();
-            self.stopped = Some(now());
-            if let Some(size) = regular(&dir.join(OUTPUT)).filter(|n| *n > 0) {
-                // Only the final atomic remux creates this file.
-                self.status = Status::Finished;
-                self.output_bytes = Some(size);
+            if self.status.active() {
+                self.stopped = Some(now());
+            }
+            // The app may have stopped between the scheduler's atomic publish
+            // and saving job.json. Do not treat an unrelated MKV as our output.
+            let output = dir.join(OUTPUT);
+            let saved = if !self.fresh && self.status.active() && self.source_matches(dir) {
+                ManifestStore::preview(
+                    &dir.join("work"),
+                    &dir.join(SOURCE),
+                    &output,
+                    ResumePolicy::Safe,
+                )
+                .ok()
+                .flatten()
             } else {
+                None
+            };
+            if self.status.active()
+                && let Ok(stamp) = FileStamp::read(&output)
+                && saved.as_ref().and_then(|job| job.published_output) == Some(stamp)
+            {
+                self.status = Status::Finished;
+                self.report.saved = 0;
+                self.output_bytes = Some(stamp.bytes);
+                self.output_stamp = Some(stamp);
+                self.report.note("Recovered finished output", false);
+            } else {
+                if let Some(saved) = saved {
+                    self.report.saved = saved.committed as u32;
+                }
                 self.status = if self.status == Status::Canceling {
                     Status::Canceled
                 } else {
@@ -205,14 +333,17 @@ impl Job {
             }
         }
         if self.status == Status::Finished {
-            if regular(&dir.join(OUTPUT)) != self.output_bytes || self.output_bytes.is_none() {
-                self.error = Some("The saved output is missing or has changed.".into());
+            if !FileStamp::read(&dir.join(OUTPUT)).is_ok_and(|current| self.output_matches(current))
+            {
+                self.error = Some(OUTPUT_CHANGED.into());
             }
-        } else if regular(&dir.join(SOURCE)) != Some(self.bytes) {
-            self.status = Status::Failed;
-            self.error = Some(
-                "The uploaded video is missing or changed. Add the original file again.".into(),
-            );
+        } else if self.require_source(dir).is_ok()
+            && self.status == Status::Ready
+            && let Err(error) = self.settings.validate(config, Some(&self.video))
+        {
+            // A queue from an earlier version may not have had a media check.
+            self.status = Status::NeedsSettings;
+            self.error = Some(settings_message(&error));
         }
     }
 
@@ -222,11 +353,7 @@ impl Job {
         let mut stop = false;
         match request {
             Action::Start if self.status.startable() => {
-                if regular(&dir.join(SOURCE)) != Some(self.bytes) {
-                    return Err(invalid(
-                        "The uploaded file is missing. Add the original video again.",
-                    ));
-                }
+                self.require_source(dir)?;
                 next.status = Status::Queued;
                 next.error = None;
                 next.report.note("Queued", false);
@@ -249,26 +376,38 @@ impl Job {
                 next.status = Status::Canceled;
                 next.report.note("Canceled", false);
             },
-            Action::Configure { settings, restart } if self.status.startable() => {
+            Action::Configure {
+                settings,
+                restart,
+                start,
+            } if self.status.startable() || self.status == Status::NeedsSettings => {
+                self.require_source(dir)?;
                 let mut same_encode = self.settings.clone();
                 same_encode.mode = settings.mode;
                 same_encode.workers.clone_from(&settings.workers);
                 let changed = same_encode != settings;
-                if !restart && changed && self.report.verified > 0 {
+                if !restart && changed && (self.report.verified > 0 || self.report.saved > 0) {
                     return Err(invalid(
-                        "Changing the encode settings requires starting over.",
+                        "Saved segments use the previous settings. Select Start over to discard them, or keep the original settings.",
                     ));
                 }
                 next.fresh |= changed || restart;
                 next.settings = settings;
-                next.status = Status::Ready;
+                next.status = if start { Status::Queued } else { Status::Ready };
                 next.error = None;
                 if next.fresh {
-                    next.report = Report::default();
+                    next.report.reset_metrics();
                     next.started = None;
                     next.stopped = None;
                 }
-                next.report.note("Settings saved", false);
+                next.report.note(
+                    if start {
+                        "Settings saved and job queued"
+                    } else {
+                        "Settings saved"
+                    },
+                    false,
+                );
             },
             _ => {
                 return Err(invalid(
@@ -276,6 +415,7 @@ impl Job {
                 ));
             },
         }
+        next.revision = self.revision.wrapping_add(1);
         next.save(dir)?;
         *self = next;
         if stop && let Some(token) = &self.cancel {
@@ -291,7 +431,12 @@ pub enum Action {
     Start,
     Pause,
     Cancel,
-    Configure { settings: Settings, restart: bool },
+    Configure {
+        settings: Settings,
+        restart: bool,
+        #[serde(default)]
+        start: bool,
+    },
 }
 
 pub struct Queue {
@@ -300,7 +445,7 @@ pub struct Queue {
 }
 
 impl Queue {
-    pub fn load(root: &Path) -> Result<Self> {
+    pub fn load(root: &Path, config: &Config) -> Result<Self> {
         let mut jobs = vec![];
         for entry in fs::read_dir(root)? {
             let entry = entry?;
@@ -322,10 +467,14 @@ impl Queue {
             if id != job.id || id.to_string() != entry.file_name().to_string_lossy() {
                 continue;
             }
-            job.recover(&path);
+            job.recover(&path, config);
             jobs.push(job);
         }
-        jobs.sort_by_key(|j| j.created);
+        jobs.sort_by_key(|j| (j.created, j.id));
+        let mut used = HashSet::new();
+        for job in &mut jobs {
+            job.assign_label(&mut used);
+        }
         let limit = fs::read(root.join("concurrency.json"))
             .ok()
             .and_then(|raw| serde_json::from_slice::<usize>(&raw).ok())
@@ -337,6 +486,18 @@ impl Queue {
     fn running(&self) -> usize {
         self.jobs.iter().filter(|job| job.status.active()).count()
     }
+}
+
+pub fn settings_message(error: &DomainError) -> String {
+    let text = match error {
+        DomainError::InvalidEncodeSpec(message) | DomainError::InvalidInput(message) => {
+            message.clone()
+        },
+        other => other.to_string(),
+    };
+    text.replace("--pixel-format", "Pixel format")
+        .replace("--codec ", "Video encoder ")
+        .replace("--crf", "Quality (CRF)")
 }
 
 fn describe(error: &DomainError, dir: &Path, settings: &Settings) -> String {
@@ -375,10 +536,8 @@ fn describe(error: &DomainError, dir: &Path, settings: &Settings) -> String {
 async fn execute(app: &App, job: Job, token: CancellationToken) -> Result<()> {
     let id = job.id;
     let dir = app.job_dir(id);
-    if regular(&dir.join(SOURCE)) != Some(job.bytes) {
-        return Err(invalid(
-            "Uploaded video changed or went missing. Add it again.",
-        ));
+    if !job.source_matches(&dir) {
+        return Err(invalid(SOURCE_CHANGED));
     }
     let mut config = job.settings.config(&app.config);
     config.client.work_dir = dir.join("work");
@@ -425,10 +584,18 @@ fn finish(app: &App, id: Uuid, result: Result<()>) -> bool {
     job.cancel = None;
     job.report.stop();
     match result {
-        Ok(()) => {
-            job.output_bytes = regular(&dir.join(OUTPUT));
+        Ok(()) if let Ok(stamp) = FileStamp::read(&dir.join(OUTPUT)) => {
+            job.output_stamp = Some(stamp);
+            job.output_bytes = Some(stamp.bytes);
             job.status = Status::Finished;
             job.report.note("Output ready for download", false);
+        },
+        Ok(()) => {
+            job.status = Status::Failed;
+            let message =
+                "The output could not be found. The uploaded video is still available for retry.";
+            job.error = Some(message.into());
+            job.report.note(message, true);
         },
         Err(DomainError::Cancelled) => {
             if job.status == Status::Canceling {

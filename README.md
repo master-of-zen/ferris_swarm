@@ -9,12 +9,21 @@ Ferris Swarm splits video at scene boundaries, encodes the scenes on compatible 
 Open **Ferris Swarm** in your applications menu. The app starts a private local server and opens your browser. Launch it again to reconnect to the same queue.
 
 1. Drop videos onto **Queue** or select **Add videos**. Choose a codec, quality and speed preset. The default **This computer only** keeps video on this machine.
-2. Select **Start encoding** to begin immediately, or **Add to queue** to save the settings and start later. Use **Concurrent jobs** to choose how many videos can run together. All local jobs share the local CPU pool.
-3. Select a filename to see verified frames, active segments, speed, estimated time left and worker assignments. The browser tab title tracks progress in the background. **Matrix** breaks down work by computer. **Timing** shows the latest 100 segment receipts for a video. **Events** shows progress, interruptions and retries.
+2. Select **Start encoding** to begin immediately, or **Add to queue** to save the settings and start later. **Start all ready** skips jobs that need attention. **Concurrent jobs** controls how many videos can run together. Local jobs share the CPU pool.
+3. Select a filename to see verified frames, active segments, speed, estimated time left and worker assignments. The browser tab title tracks progress in the background. **Matrix** breaks down work by computer. **Timing** shows the latest 100 segment receipts for a video. **Events** shows progress, interruptions and retries. A page refresh keeps your place and filters.
 4. Use **Pause** or **Cancel job** to stop an encode. **Resume** and **Retry** check saved segments before continuing. Edit settings to choose another worker. Select **Start over** if changing settings requires discarding existing work.
 5. In **Finished**, select **Download** to save the MKV using your browser. **Remove job** deletes the managed job files, including its stored output. Your original file and downloaded copies stay in place.
 
 Finish uploading before closing the tab. Encodes continue in the background. The power button quits the dashboard, pauses active jobs and stops any worker started there. Reopen the app and resume when ready.
+
+### When a video needs attention
+
+- **Review** means the upload is saved. Choose **Fix settings**, select a compatible pixel format or encoder and choose **Save and start**. For a screen recording, 4:4:4 keeps fine color detail when available.
+- **Stop upload** leaves accepted videos in the queue. If some files fail, the picker keeps only the files still to add. Repeated filenames receive numbers in the queue and suggested download names. Expand the job to check the original name.
+- If the app stops unexpectedly, **Resume** rechecks saved segments before reusing them. To keep that work, leave the encode settings unchanged. If another tab edits a job, reopen its settings to review the newer values.
+- A missing or changed MKV leaves an error on its row. Restore the managed output and try **Download** again, or add the original video to encode it again.
+
+### Workers and CPU limits
 
 To distribute work, [connect a worker in the browser](MDNS_IMPLEMENTATION.md#connect-from-the-dashboard). The **Workers** view probes saved workers and, when enabled, looks for LAN announcements. Only paired or statically configured workers can receive segments. You can restrict a job to specific workers in the **Encode on** menu.
 
@@ -178,7 +187,7 @@ For x264, `workers --codec x264` now reports the encoder core and revision when 
 
 Run `cargo test --workspace --locked` with FFmpeg including libx264 and libsvtav1, ffprobe and permission to bind loopback sockets. The transport and CLI tests start isolated workers on ephemeral ports.
 
-For browser checks, build the release binary and run `node scripts/check_web_ui.cjs` with Playwright, Chromium and FFmpeg including libx264, libx265, libsvtav1, libaom-av1, FFV1 and AAC. Set `FERRIS_SWARM_BIN` or `CHROMIUM_BIN` to override the executables. This test runs two temporary dashboards on loopback. It exercises all four encoders, the file picker, drag-and-drop, interruption and resume, pairing, CPU limits, concurrent jobs and downloads. It checks decoded video and audio and tests the interface at four widths.
+For browser checks, build the release binary and run `node scripts/check_web_ui.cjs` with Playwright, Chromium and FFmpeg including 10-bit libx264, libx265, libsvtav1, libaom-av1, FFV1 and AAC. Set `FERRIS_SWARM_BIN` or `CHROMIUM_BIN` to override the executables. The test launches temporary dashboards on loopback. It exercises all four encoders, partial uploads, drag-and-drop, pairing, CPU limits, concurrent jobs, conflicting edits, forced shutdown, resume and download recovery. It checks decoded video and audio and tests the interface at four widths.
 
 ## Check media on one machine
 

@@ -24,6 +24,9 @@ pub struct Report {
     scanned: u64,
     pub verified_frames: u64,
     pub verified: u32,
+    /// Recorded on disk but not yet rechecked by the new run.
+    #[serde(default)]
+    pub saved: u32,
     reused: u32,
     #[serde(default)]
     reused_frames: u64,
@@ -75,13 +78,19 @@ impl Report {
         self.events.truncate(80);
     }
 
-    pub fn begin(&mut self) {
+    pub fn reset_metrics(&mut self) {
         let events = std::mem::take(&mut self.events);
         *self = Self {
             events,
-            phase: "Checking video".into(),
             ..Self::default()
         };
+    }
+
+    pub fn begin(&mut self) {
+        let saved = self.saved.max(self.verified);
+        self.reset_metrics();
+        self.saved = saved;
+        self.phase = "Checking video".into();
     }
 
     pub fn stop(&mut self) {
@@ -154,6 +163,7 @@ impl Report {
                 invalid_chunks,
                 known_chunks,
             } => {
+                self.saved = 0;
                 self.verified = reused_chunks;
                 self.verified_frames = reused_frames;
                 self.known = known_chunks;
@@ -170,10 +180,12 @@ impl Report {
                 emitted_chunks,
                 scanned_frames,
             } => {
+                self.saved = 0;
                 self.known = emitted_chunks;
                 self.scanned = scanned_frames;
             },
             JobEvent::ScanComplete { total_chunks } => {
+                self.saved = 0;
                 self.total = Some(total_chunks);
                 self.known = total_chunks;
                 self.scanned = self.frames;

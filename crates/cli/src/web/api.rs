@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{DefaultBodyLimit, Path, Request, State},
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{MethodRouter, get, post},
@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{
     Api, App, Problem, files,
-    jobs::{Action, Status, save_json},
+    jobs::{Action, Status, save_json, settings_message},
     workers,
 };
 
@@ -99,6 +99,7 @@ async fn boundary(State(app): State<App>, req: Request<Body>, next: Next) -> Res
     {
         return Problem::denied().into_response();
     }
+    let download = req.uri().path().starts_with("/download/");
     let mut response = tokio::select! {
         biased;
         result = next.run(req) => result,
@@ -114,8 +115,17 @@ async fn boundary(State(app): State<App>, req: Request<Body>, next: Next) -> Res
         header::REFERRER_POLICY,
         HeaderValue::from_static("same-origin"),
     );
-    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
-        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; media-src blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"));
+    // Only the download response can be framed, and only by this dashboard.
+    // An error stays inside the tab without replacing its queue or file inputs.
+    let policy = if download {
+        "default-src 'none'; base-uri 'none'; frame-ancestors 'self'"
+    } else {
+        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; media-src blob:; connect-src 'self'; base-uri 'none'; frame-src 'self'; frame-ancestors 'none'; form-action 'self'"
+    };
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(policy),
+    );
     headers.insert(
         "cross-origin-resource-policy",
         HeaderValue::from_static("same-origin"),
@@ -150,26 +160,47 @@ async fn snapshot(State(app): State<App>) -> Json<Value> {
     }))
 }
 
+// A form or confirmation can remain open while another tab changes this job.
+// Compare under the queue lock so a stale action cannot overwrite that change.
+fn check_revision(headers: &HeaderMap, revision: u64) -> Api<()> {
+    if let Some(value) = headers.get("x-ferris-revision")
+        && value != revision.to_string().as_str()
+    {
+        return Err(Problem::conflict(
+            "This job changed in another tab. Reopen it to review the latest settings.",
+        ));
+    }
+    Ok(())
+}
+
 async fn action(
     State(app): State<App>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
     Json(action): Json<Action>,
 ) -> Api<StatusCode> {
-    if let Action::Configure { settings, .. } = &action {
-        settings.validate(&app.config)?;
-    }
     let mut queue = app.queue.lock().unwrap();
     let job = queue
         .jobs
         .iter_mut()
         .find(|j| j.id == id)
         .ok_or_else(Problem::missing)?;
+    check_revision(&headers, job.revision)?;
+    if let Action::Configure { settings, .. } = &action {
+        settings
+            .validate(&app.config, Some(&job.video))
+            .map_err(|err| Problem::bad(settings_message(&err)))?;
+    }
     job.action(&app.job_dir(id), action)?;
     app.wake.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn remove(State(app): State<App>, Path(id): Path<Uuid>) -> Api<StatusCode> {
+async fn remove(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Api<StatusCode> {
     let dir = app.job_dir(id);
     let trash = files::stage(&app.root)?;
     {
@@ -179,6 +210,7 @@ async fn remove(State(app): State<App>, Path(id): Path<Uuid>) -> Api<StatusCode>
             .iter()
             .position(|job| job.id == id)
             .ok_or_else(Problem::missing)?;
+        check_revision(&headers, queue.jobs[index].revision)?;
         if queue.jobs[index].status.active() {
             return Err(Problem::conflict(
                 "Pause or cancel the job before removing it.",

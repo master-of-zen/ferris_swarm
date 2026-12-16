@@ -39,6 +39,7 @@ async function launch(name) {
   const env = {...process.env,HOME:home,XDG_CACHE_HOME:home,XDG_CONFIG_HOME:home,XDG_DATA_HOME:home,TMPDIR:home};
   delete env.FERRIS_SWARM_TOKEN;
   const shortcut = join(home,'data/open.html');
+  const previous = fs.existsSync(shortcut) ? fs.readFileSync(shortcut) : null;
   const child = spawn(binary,['web','--no-open','--no-mdns','--data-dir',join(home,'data')],{
     cwd:home,env,stdio:'ignore'
   });
@@ -46,7 +47,10 @@ async function launch(name) {
   child.on('exit',()=>instances.delete(child));
   await until(() => {
     assert.equal(child.exitCode,null,'Dashboard exited early');
-    return fs.existsSync(shortcut);
+    if (!previous) return fs.existsSync(shortcut);
+    // Hard stops leave the old shortcut behind until the next launch.
+    try { return !fs.readFileSync(shortcut).equals(previous); }
+    catch (err) { if (err.code!=='ENOENT') throw err; }
   },'web service startup',30);
   if (process.platform !== 'win32') assert.equal(fs.statSync(shortcut).mode & 0o077,0);
   return {child, shortcut, home};
@@ -135,6 +139,7 @@ async function downloaded(page,id,source,frames,codec='h264') {
   const audio = path => ffmpeg(['-i',path,'-map','0:a:0','-c','copy','-f','data','-']);
   assert.ok(audio(source).equals(audio(file)),'Audio changed during encoding');
   assert.ok(download.suggestedFilename().endsWith('.mkv'));
+  return {video,name:download.suggestedFilename()};
 }
 
 async function fits(page,width,section) {
@@ -163,6 +168,10 @@ async function localTest(client, page, source) {
   await submit(page,'Add to queue');
   const {jobs:[ready]} = await state(page);
   assert.equal(ready.status,'ready');
+  await page.locator('[data-act=filter][data-id=finished]').click();
+  await page.reload();
+  await page.getByText('No finished videos yet',{exact:true}).waitFor();
+  await page.locator('[data-act=filter][data-id=queue]').click();
   await click(page,'Start');
   await waitForJob(page,ready.id,j=>j.report.verified>0,'first segment');
   await click(page,'Pause');
@@ -187,6 +196,9 @@ async function localTest(client, page, source) {
   await until(()=>!fs.existsSync(join(client.home,'data',ready.id,'work')),'temporary file cleanup');
   assert.ok(!fs.existsSync(join(client.home,'data',ready.id,'source.media')));
   assert.ok(fs.existsSync(source),'Original was removed');
+  await page.locator('[data-act=filter][data-id=queue]').click();
+  await page.reload();
+  await page.getByText('Queue is clear',{exact:true}).waitFor();
   console.log('PASS file picker, invalid media rejection, pause, reload, verified resume, 384 decoded frames and matching AAC');
 }
 
@@ -282,6 +294,7 @@ async function batchTest(page,source) {
   assert.equal(ready.length,2);
   assert.notEqual(ready[0].id,ready[1].id);
   assert.equal(ready[0].name,ready[1].name);
+  assert.notEqual(await rows.first().locator('.title').innerText(),await rows.last().locator('.title').innerText());
   assert.equal(await page.locator('one').count(),0);
   await click(rows.first(),'Edit settings');
   await dialog(page).locator('[name=codec]').selectOption('x265');
@@ -297,7 +310,8 @@ async function batchTest(page,source) {
   await click(page,'Retry');
   for (const job of ready) await waitForJob(page,job.id,j=>j.status==='finished','parallel jobs');
   await downloaded(page,ready[0].id,source,144,'hevc');
-  await downloaded(page,ready[1].id,source,144);
+  const second = await downloaded(page,ready[1].id,source,144);
+  assert.match(second.name,/\(2\)\.x264\.mkv$/);
   console.log('PASS drag and drop, same-name Unicode uploads, edit, concurrent jobs, cancel, retry, x265 and x264 downloads');
 }
 
@@ -317,6 +331,179 @@ async function av1Test(page,source) {
     await downloaded(page,job.id,source,144,'av1');
     console.log(`PASS ${codec} preset ${preset}, 144 decoded frames and matching AAC`);
   }
+}
+
+async function interruptedBatchTest(client,page,source) {
+  await page.setViewportSize({width:320,height:568});
+  const count = (await state(page)).jobs.length;
+  await choose(page,source);
+  // Hold the initial disk-space check. Stop must work before an upload starts.
+  let release;
+  const held = new Promise(resolve=>{release=resolve;});
+  await page.route('**/api/jobs/check',async route=>{await held; await route.abort();},{times:1});
+  try {
+    await Promise.all([page.waitForRequest('**/api/jobs/check'),click(dialog(page),'Start encoding')]);
+    await click(dialog(page),'Stop upload');
+    await page.locator('#dialog-error').filter({hasText:/Upload stopped/}).waitFor({timeout:3000});
+    assert.equal((await state(page)).jobs.length,count);
+    assert.equal(await dialog(page).locator('.file').count(),1);
+  } finally { release(); }
+  await click(dialog(page),'Cancel');
+
+  const good = {name:'duplicate.mp4',mimeType:'video/mp4',buffer:fs.readFileSync(source)};
+  const bad = {...good,name:'broken.mp4',buffer:Buffer.from('invalid media')};
+  await choose(page,[good,bad,good]);
+  await click(dialog(page),'Add to queue');
+  const error = page.locator('#dialog-error').filter({hasText:/2 of 3 added/});
+  await error.waitFor();
+  assert.ok(await error.evaluate(el=>{
+    const rect = el.getBoundingClientRect();
+    return rect.top>=0 && rect.bottom<=document.querySelector('.dialog-actions').getBoundingClientRect().top;
+  }),'Mobile upload errors must be visible above the actions');
+  assert.equal(await dialog(page).locator('.file').count(),1);
+  await click(dialog(page),'Remove broken.mp4');
+  assert.ok(await error.isHidden());
+  await click(dialog(page),'Cancel');
+  await page.setViewportSize({width:1366,height:860});
+  const [first,second] = (await state(page)).jobs.slice(count);
+  const input = join(client.home,'data',first.id,'source.media');
+  fs.renameSync(input,input+'.held');
+  await click(page,'Start all ready');
+  await page.locator(`[data-job="${first.id}"] .qerror`).filter({hasText:/missing/}).waitFor();
+  await waitForJob(page,second.id,j=>j.status==='finished','second job after a missing upload');
+  fs.renameSync(input+'.held',input);
+  await click(page,'Retry');
+  await waitForJob(page,first.id,j=>j.status==='finished','restored upload');
+  const a = await downloaded(page,first.id,source,144);
+  const b = await downloaded(page,second.id,source,144);
+  assert.notEqual(a.name,b.name);
+  console.log('PASS stop during initial check, partial mobile upload, missing input, independent batch jobs and distinct downloads');
+}
+
+async function correctionTest(client,page,source) {
+  const screen = join(root,'conference.mkv');
+  ffmpeg(['-f','lavfi','-i','testsrc=size=397x247:rate=24:duration=3',
+    '-f','lavfi','-i','sine=frequency=360:duration=3','-c:v','libx264','-pix_fmt','yuv444p','-g','48','-c:a','aac',screen]);
+  const portrait = join(root,'portrait.mov');
+  ffmpeg(['-display_rotation','90','-i',source,'-c','copy',portrait]);
+  await choose(page,[screen,portrait],'x264',2);
+  const form = dialog(page);
+  const codec = form.locator('[name=codec]');
+  const quality = form.locator('[name=crf]');
+  const options = form.locator('[name=options]');
+  await quality.fill('22.5');
+  await form.locator('summary').click();
+  await options.fill('keyint=48');
+  await codec.selectOption('x265');
+  assert.equal(await quality.inputValue(),'22.5');
+  assert.equal(await options.inputValue(),'');
+  await quality.fill('26');
+  await codec.selectOption('aom-av1');
+  assert.equal(await options.inputValue(),'');
+  await codec.selectOption('x264');
+  assert.equal(await quality.inputValue(),'22.5');
+  assert.equal(await form.locator('[name=preset]').inputValue(),'2');
+  assert.equal(await options.inputValue(),'keyint=48');
+  await submit(page,'Start encoding');
+  const [review,phone] = (await state(page)).jobs.slice(-2);
+  assert.equal(review.status,'needs_settings');
+  assert.equal(review.started,null);
+  assert.equal(review.report.verified,0);
+  assert.ok(fs.existsSync(join(client.home,'data',review.id,'source.media')));
+  assert.deepEqual([phone.video.width,phone.video.height],[216,384]);
+  await waitForJob(page,phone.id,j=>j.status==='finished','rotated phone video');
+  const row = page.locator(`[data-job="${review.id}"]`);
+  await page.setViewportSize({width:320,height:568});
+  await click(row,'Fix settings');
+  const format = form.locator('[name=pixel_format]');
+  assert.ok(await format.evaluate(el=>{
+    const rect = el.getBoundingClientRect();
+    return rect.top>=0 && rect.bottom<=document.querySelector('.dialog-actions').getBoundingClientRect().top;
+  }),'The setting to fix must be visible when the dialog opens');
+  assert.ok(await format.evaluate(el=>el.required && !el.validity.valid));
+  assert.deepEqual(await format.evaluate(el=>[...el.options].map(o=>o.value)),['','yuv444p10le']);
+  await format.selectOption('yuv444p10le');
+  await submit(page,'Save and start');
+  await waitForJob(page,review.id,j=>j.status==='finished','corrected screen recording');
+  const corrected = await downloaded(page,review.id,screen,72);
+  assert.deepEqual([corrected.video.width,corrected.video.height,corrected.video.pix_fmt],[397,247,'yuv444p10le']);
+  await page.setViewportSize({width:1366,height:860});
+  const {video} = await downloaded(page,phone.id,portrait,144);
+  assert.deepEqual([video.width,video.height],[216,384]);
+  console.log('PASS per-encoder drafts, portrait dimensions and correction without re-upload, 216 decoded frames and matching AAC');
+
+  // With both tabs populated, keep the chosen filter, inspector and event scope.
+  await choose(page,source);
+  await submit(page,'Add to queue');
+  const finished = page.locator('[data-act=filter][data-id=finished]');
+  await page.locator('[data-act=filter][data-id=queue][aria-pressed=true]').waitFor();
+  await finished.click();
+  await row.locator('[data-act=expand]').click();
+  await page.reload();
+  await row.locator('.inspector').waitFor();
+  assert.equal(await finished.getAttribute('aria-pressed'),'true');
+  await click(row,'Events');
+  await page.locator('#issues').check();
+  await page.reload();
+  await page.locator('#issues').waitFor();
+  assert.ok(await page.locator('#issues').isChecked());
+  assert.equal(await page.locator('#scope').inputValue(),review.id);
+  await page.locator('.event .title').first().click();
+  await row.locator('.inspector').waitFor();
+  const output = join(client.home,'data',review.id,'result.mkv');
+  fs.renameSync(output,output+'.held');
+  await click(row,'Download');
+  await row.locator('.qerror').filter({hasText:/missing/}).waitFor();
+  assert.equal(new URL(page.url()).pathname,'/');
+  assert.ok(await page.locator('nav').isVisible());
+  fs.renameSync(output+'.held',output);
+  await downloaded(page,review.id,screen,72);
+  await row.locator('.qerror').waitFor({state:'hidden'});
+  console.log('PASS reload with mixed queue and event filters, missing download stays in dashboard, restored output downloads');
+}
+
+async function restartTest(source) {
+  let app = await launch('restart');
+  let page = await open(app);
+  await choose(page,source,'x264',7);
+  await submit(page,'Add to queue');
+  const other = await open(app);
+  await click(other,'Edit settings');
+  await click(page,'Edit settings');
+  await dialog(page).locator('[name=crf]').fill('21');
+  await submit(page,'Save settings');
+  await dialog(other).locator('[name=preset]').selectOption('6');
+  await click(dialog(other),'Save settings');
+  await other.locator('#dialog-error').filter({hasText:/changed in another tab/}).waitFor();
+  const [job] = (await state(page)).jobs;
+  assert.equal(job.settings.crf,21);
+  assert.equal(job.settings.preset,7);
+  await other.close();
+  await click(page,'Start');
+  const running = await waitForJob(page,job.id,j=>j.report.verified>0,'saved segment before hard stop');
+  assert.equal(running.status,'running');
+  const stopped = once(app.child,'exit');
+  app.child.kill('SIGKILL');
+  await stopped;
+  await page.close();
+
+  app = await launch('restart');
+  page = await open(app);
+  const [recovered] = (await state(page)).jobs;
+  assert.equal(recovered.status,'paused');
+  assert.ok(recovered.report.saved>=running.report.verified);
+  await click(page,'Edit settings');
+  await dialog(page).locator('[name=crf]').fill('24');
+  await click(dialog(page),'Save settings');
+  await page.locator('#dialog-error').filter({hasText:/Start over/}).waitFor();
+  await click(dialog(page),'Cancel');
+  await click(page,'Resume');
+  const done = await waitForJob(page,job.id,j=>j.status==='finished','resume after hard stop');
+  assert.ok(done.report.reused>=running.report.verified);
+  assert.equal(done.report.saved,0);
+  await downloaded(page,job.id,source,384);
+  await quit(page,app);
+  console.log('PASS stale edit blocked, hard stop, saved segments protected and reused, 384 decoded frames and matching AAC');
 }
 
 async function widths(page) {
@@ -367,7 +554,10 @@ async function main() {
   await submit(page,'Remove job');
   assert.equal((await state(page)).jobs.length,5);
   assert.ok(fs.existsSync(original) && fs.existsSync(other));
+  await interruptedBatchTest(client,page,other);
+  await correctionTest(client,page,other);
   await quit(page,client);
+  await restartTest(original);
   assert.deepEqual(errors,[]);
   console.log('PASS restart, history, removal, originals intact and clean shutdown');
 }

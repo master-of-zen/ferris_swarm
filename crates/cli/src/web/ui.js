@@ -86,11 +86,14 @@ function failure(status, text) {
   return e;
 }
 
-export async function api(path, method = 'GET', payload) {
+export async function api(path, method = 'GET', payload, {signal,revision} = {}) {
+  const timeout = AbortSignal.timeout(path === 'state' ? 10000 : 35000);
+  const headers = {...auth,'Content-Type':'application/json'};
+  if (revision != null) headers['X-Ferris-Revision'] = String(revision);
   const response = await fetch('/api/'+path, {
-    method, cache:'no-store', headers: {...auth,'Content-Type':'application/json'},
+    method, cache:'no-store', headers,
     body: payload === undefined ? undefined : JSON.stringify(payload),
-    signal: AbortSignal.timeout(path === 'state' ? 10000 : 35000)
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout
   });
   if (!response.ok) throw failure(response.status, await response.text());
   return response.status === 204 ? undefined : response.json();
@@ -98,7 +101,7 @@ export async function api(path, method = 'GET', payload) {
 
 export async function upload(file, settings, start, signal, progress) {
   const job = {name:file.name,size:file.size,settings,start};
-  await api('jobs/check','POST',job);
+  await api('jobs/check','POST',job,{signal});
   signal.throwIfAborted();
   const body = new FormData();
   body.append('job',JSON.stringify(job));
@@ -116,8 +119,9 @@ export async function upload(file, settings, start, signal, progress) {
     xhr.onabort = () => reject(new DOMException('Upload canceled.','AbortError'));
     xhr.onerror = () => reject(failure(0,''));
     xhr.onload = () => {
-      if (xhr.status === 200) resolve(JSON.parse(xhr.responseText));
-      else reject(failure(xhr.status,xhr.responseText));
+      if (xhr.status !== 200) return reject(failure(xhr.status,xhr.responseText));
+      try { resolve(JSON.parse(xhr.responseText)); }
+      catch { reject(new Error('Could not confirm the upload. Check the queue before trying again.')); }
     };
     xhr.send(body);
   });
@@ -127,6 +131,7 @@ export function download(id) {
   const form = document.createElement('form');
   form.method = 'post';
   form.action = '/download/'+encodeURIComponent(id);
+  form.target = 'download-result';
   const key = document.createElement('input');
   key.type = 'hidden';
   key.name = 'session';

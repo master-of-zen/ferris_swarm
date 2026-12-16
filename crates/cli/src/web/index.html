@@ -29,6 +29,7 @@
   </header>
   <div class="shell">
     <div id="alert" role="alert" hidden></div>
+    <div id="toast" role="status" aria-live="polite" hidden></div>
     <main id="main" aria-label="Workspace content">
       <div class="loading">Connecting to Ferris Swarm…</div>
     </main>
@@ -38,7 +39,7 @@
     </footer>
   </div>
   <dialog id="modal" aria-labelledby="dialog-title"></dialog>
-  <div id="toast" role="status" aria-live="polite" hidden></div>
+  <iframe id="download-result" name="download-result" title="Video download" hidden></iframe>
   <div id="drop" hidden>Drop videos to add them</div>
   <input type="file" id="picker" multiple accept="video/*,.mkv,.webm,.m4v,.mov,.avi,.ts,.m2ts,.mts,.mxf,.mpg,.mpeg,.vob,.ogv,.wmv,.flv,.3gp,.ivf,.y4m" hidden>
   <template id="reel">

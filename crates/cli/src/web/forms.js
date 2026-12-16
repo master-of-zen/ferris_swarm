@@ -36,7 +36,8 @@ export function forms(state, changed) {
     modal.innerHTML = `<form autocomplete="off">
       <div class="between dialog-head"><h2 id="dialog-title">${esc(title)}</h2>${square('dismiss','Close','close')}</div>
       <div class="stack dialog-body">${body}</div>
-      <div id="dialog-error" role="alert" class="notice" hidden></div>
+      ${type === 'add' ? '<div id="reporting" role="status" hidden></div>' : ''}
+      <div id="dialog-error" role="alert" class="notice" tabindex="-1" hidden></div>
       <div class="dialog-actions">
         <button type="button" class="btn left" data-act="dismiss">${onSubmit ? 'Cancel':'Close'}</button>${buttons}
       </div></form>`;
@@ -47,12 +48,15 @@ export function forms(state, changed) {
     const lock = value => {
       busy = value;
       base.inert = value;
+      base.hidden = value && type === 'add';
       for (const b of form.querySelectorAll('button[type=submit]')) {
         b.disabled = value;
+        b.hidden = value && type === 'add';
         if (value) b.dataset.label = b.innerHTML;
         if (!value && b.dataset.label) b.innerHTML = b.dataset.label;
       }
       cancelButton.textContent = value && type === 'add' ? 'Stop upload' : 'Cancel';
+      if (value && type === 'add') cancelButton.focus({preventScroll:true});
       for (const b of form.querySelectorAll('[data-act="dismiss"]')) b.disabled = value && type !== 'add';
     };
     form.onsubmit = async e => {
@@ -66,11 +70,12 @@ export function forms(state, changed) {
         await onSubmit(values, e.submitter?.value);
         modal.close();
       } catch (err) {
+        if (err.status === 409) changed();
         error.textContent = err.message;
         error.hidden = false;
-        error.scrollIntoView({block:'nearest'});
       } finally {
         lock(false);
+        if (!error.hidden) error.focus();
       }
     };
     modal.showModal();
@@ -82,6 +87,7 @@ export function forms(state, changed) {
   }
 
   function fileList() {
+    $('#dialog-error').hidden = true;
     const total = files.reduce((n,f) => n + f.size,0);
     const rows = files.map((file,i) =>
       `<div class="file">${icon('film',18)}<span class="truncate grow" title="${esc(file.name)}">${esc(file.name)}</span>
@@ -93,9 +99,10 @@ export function forms(state, changed) {
       <strong>Drop videos or browse files</strong><span class="hint">MP4, MKV, MOV, WebM and more</span></button>`;
   }
 
-  function settingsForm(settings) {
+  function settingsForm(settings, review = false) {
     const avc = settings.codec.startsWith('x');
-    return `<div class="fields">
+    const format = '<label class="field">Pixel format<select name="pixel_format"></select><small id="format-note" hidden></small></label>';
+    return `${review ? format : ''}<div class="fields">
       <label class="field wide">Encode on
         <select name="mode">${Object.entries(modes).map(([id,label])=>option(id,label,settings.mode)).join('')}</select>
         <span id="privacy" class="hint"></span>
@@ -111,9 +118,9 @@ export function forms(state, changed) {
       </label>
       <label class="field">Speed preset<select name="preset"></select><small id="speed-note"></small></label>
     </div>
-    <details ${settings.pixel_format || settings.options?.length ? 'open' : ''}><summary>Advanced settings</summary>
+    <details ${(!review && settings.pixel_format) || settings.options?.length ? 'open' : ''}><summary>Advanced settings</summary>
       <div class="stack">
-        <label class="field">Pixel format<select name="pixel_format"></select></label>
+        ${review ? '' : format}
         <label class="field">Encoder options
           <textarea name="options" rows="2" spellcheck="false" placeholder="One key=value per line">${esc(settings.options?.join('\n') || '')}</textarea>
           <small>Optional. Only supported settings for the chosen encoder are accepted.</small>
@@ -122,11 +129,14 @@ export function forms(state, changed) {
     </details>`;
   }
 
-  function bindSettings(settings) {
+  function bindSettings(settings, video = null) {
     const form = $('form',modal);
     const {codec,preset,crf,mode,pixel_format: format} = form.elements;
+    const options = form.elements.namedItem('options');
     const targets = $('#targets');
     const defaults = state().local?.capabilities.encoder_versions || {};
+    const drafts = new Map();
+    let previousCodec = codec.value;
     function selectedCodec(value,pixfmt) {
       const spec = codecs[codec.value];
       const x = codec.value.startsWith('x');
@@ -138,9 +148,23 @@ export function forms(state, changed) {
       crf.max = x ? 51 : 63;
       crf.step = x ? 0.1 : 1;
       $('#speed-note').textContent = x ? 'Lower is faster' : 'Higher is faster';
-      const available = ['yuv420p','yuv420p10le'];
+      let available = ['yuv420p','yuv420p10le'];
       if (codec.value !== 'svt-av1') available.push('yuv422p10le','yuv444p10le');
-      format.innerHTML = option('','Same as source',pixfmt) + available.map(f=>option(f,f,pixfmt)).join('');
+      // Match the chroma alignment checks in EncodeSpec::validate_dimensions.
+      if (x && video?.width % 2) available = ['yuv444p10le'];
+      else if (x && video?.height % 2) available = ['yuv422p10le','yuv444p10le'];
+      const same = !video || available.includes(video.format);
+      const descriptions = {yuv420p:'8-bit 4:2:0',yuv420p10le:'10-bit 4:2:0',yuv422p10le:'10-bit 4:2:2',yuv444p10le:'10-bit 4:4:4'};
+      format.innerHTML = option('',same ? 'Same as source' : 'Choose a format',pixfmt) +
+        available.map(f=>option(f,f+' · '+descriptions[f],pixfmt)).join('');
+      format.required = !same;
+      const advanced = format.closest('details');
+      if (advanced && !same) advanced.open = true;
+      const hint = $('#format-note');
+      hint.hidden = same;
+      hint.textContent = available.length === 1 ? '4:4:4 keeps the original width and height with this encoder.'
+        : available.includes('yuv444p10le') ? '4:4:4 keeps fine color detail in text and screen recordings.'
+        : 'Choose 8-bit for broad playback support or 10-bit for more color precision.';
       updateNote();
     }
     function updateNote() {
@@ -167,7 +191,7 @@ export function forms(state, changed) {
         const ids = [...new Set([...saved,...chosen])];
         targets.innerHTML = !ids.length ? '<p>Pair workers from the Workers tab before starting a remote-only encode.</p>' :
           '<span class="hint">Limit to selected workers, or leave unchecked to use all compatible workers.</span>' +
-          ids.map(id => `<label class="check" title="${esc(id)}"><input type="checkbox" name="worker" value="${esc(id)}" ${chosen.has(id)?'checked':''}>${esc(workerName(id))}${saved.includes(id)?'':' (no longer paired)'}</label>`).join('');
+          ids.map(id => `<label class="check" title="${esc(id)}"><input type="checkbox" name="worker" value="${esc(id)}" data-paired="${saved.includes(id)}" ${chosen.has(id)?'checked':''}>${esc(workerName(id))}${saved.includes(id)?'':' (no longer paired)'}</label>`).join('');
       } catch (err) {
         fetched = false;
         if (!targets.hidden) mode.setCustomValidity('Worker list unavailable. Choose this computer or try again.');
@@ -177,30 +201,42 @@ export function forms(state, changed) {
       }
     }
     codec.onchange = () => {
-      if (Number(crf.value)>51 || !Number.isInteger(Number(crf.value))) crf.value = '28';
-      selectedCodec(codecs[codec.value].preset,format.value);
+      drafts.set(previousCodec,{crf:crf.value, preset:Number(preset.value), format:format.value, options:options.value});
+      const draft = drafts.get(codec.value);
+      const value = Number(crf.value);
+      const compatible = codec.value.startsWith('x') ? value <= 51 : Number.isInteger(value);
+      crf.value = draft?.crf ?? (compatible ? crf.value : '28');
+      options.value = draft?.options ?? '';
+      selectedCodec(draft?.preset ?? codecs[codec.value].preset,draft?.format ?? format.value);
+      previousCodec = codec.value;
     };
     mode.onchange = updateMode;
     selectedCodec(settings.preset,settings.pixel_format || '');
     updateMode();
   }
 
-  function settingsFrom(form) {
+  function settingsFrom(form, start) {
     const mode = form.get('mode');
+    const workers = mode === 'only' ? [] : form.getAll('worker');
+    if (start && mode === 'off') {
+      const available = [...modal.querySelectorAll('[data-paired=true]')];
+      if (!available.length) throw new Error('Pair a worker in Workers before starting. You can also save the job and start it later.');
+      if (workers.length && !available.some(box=>box.checked)) {
+        throw new Error('The selected workers are no longer paired. Choose an available worker.');
+      }
+    }
     return {
       mode, codec:form.get('codec'), preset:Number(form.get('preset')), crf:Number(form.get('crf')),
       pixel_format:form.get('pixel_format') || null,
       options:form.get('options').split(/\r?\n/).map(o=>o.trim()).filter(Boolean),
-      workers:mode === 'only' ? [] : form.getAll('worker')
+      workers
     };
   }
 
   async function send(values, start) {
     if (!files.length) throw new Error('Choose a video first.');
-    const settings = settingsFrom(values);
-    if (start && settings.mode === 'off' && !$('#targets input')) {
-      throw new Error('Pair a worker in Workers before starting. You can also add the videos to the queue and start them later.');
-    }
+    const settings = settingsFrom(values,start);
+    let review = 0;
     const pending = [...files];
     const failures = [];
     uploading = new AbortController();
@@ -212,10 +248,11 @@ export function forms(state, changed) {
         report.innerHTML = `<b class="truncate">${index+1} / ${pending.length} · ${esc(file.name)}</b>
           <div class="track warm"><span></span></div><span class="caption small dim">Uploading…</span>`;
         try {
-          await upload(file,settings,start,uploading.signal, pct => {
+          const job = await upload(file,settings,start,uploading.signal, pct => {
             $('.track span',report).style.width = pct+'%';
             $('.caption',report).textContent = pct===100 ? 'Checking video…' : `Uploading · ${pct}%`;
           });
+          if (job.status === 'needs_settings') review++;
           files.splice(files.indexOf(file),1);
           fileList();
           changed('added');
@@ -224,9 +261,17 @@ export function forms(state, changed) {
           failures.push(file.name+' · '+err.message);
         }
       }
-      if (uploading.signal.aborted) throw new Error('Upload stopped. Videos already added stay in the queue.');
-      if (failures.length) throw new Error(failures.join('\n'));
-      notify(start ? 'Videos submitted for encoding.' : 'Added to the queue. Select Start when ready.');
+      const added = pending.length - files.length;
+      if (uploading.signal.aborted) {
+        changed();
+        throw new Error('Upload stopped. '+(added ? `${added} already added to the queue. ` : '')+'You can retry the remaining files.');
+      }
+      if (failures.length) {
+        const summary = added ? `${added} of ${pending.length} added. Only unsuccessful files are still selected.\n` : '';
+        throw new Error(summary + failures.join('\n'));
+      }
+      if (review) notify(review === 1 ? 'One video needs settings. Your upload is saved.' : review+' videos need settings. Your uploads are saved.');
+      else notify(start ? 'Videos submitted for encoding.' : 'Added to the queue. Select Start when ready.');
     } finally {
       uploading = null;
       report.hidden = true;
@@ -252,7 +297,7 @@ export function forms(state, changed) {
       settings.crf = 28;
     }
     show('add','Add videos',
-      `<div id="selection"></div><div id="reporting" hidden></div>${settingsForm(settings)}
+      `<div id="selection"></div>${settingsForm(settings)}
       <p class="hint">One MKV per video. Temporary copies are removed after a successful encode.</p>`,
       submit('Add to queue','queue','','')+submit('Start encoding','run','play'),
       (form, action) => send(form,action === 'run'));
@@ -261,15 +306,22 @@ export function forms(state, changed) {
   }
 
   function edit(job) {
-    show('edit','Edit settings',`<h3 class="wrap">${esc(job.name)}</h3>${settingsForm(job.settings)}
-      <label class="check"><input name="restart" type="checkbox">Start over and discard saved segments on the next run</label>
-      <p class="hint">Changing the codec, quality or format requires a new encode. Changing workers can reuse compatible segments.</p>`,
-      submit('Save settings'), async values => {
-        await api('jobs/'+job.id,'POST',{action:'configure',settings:settingsFrom(values),restart:values.has('restart')});
+    const review = job.status === 'needs_settings';
+    const restart = job.started ? `<label class="check"><input name="restart" type="checkbox">Start over and discard saved segments on the next run</label>
+      <p class="hint">Changing the codec, quality or format requires a new encode. Changing workers can reuse compatible segments.</p>` : '';
+    show('edit',review ? 'Fix settings' : 'Edit settings',`<div><h3 class="wrap">${esc(job.label)}</h3>
+      <p>${job.video.width}×${job.video.height} · ${esc(job.video.codec)} · ${esc(job.video.format)}</p></div>
+      ${review ? `<div class="notice review">${esc(job.error)} Your upload is saved.</div>` : ''}
+      ${settingsForm(job.settings,review)}${restart}`,
+      submit('Save settings','save','','')+submit('Save and start','run','play'), async (values,action) => {
+        const start = action === 'run';
+        await api('jobs/'+job.id,'POST',{
+          action:'configure',settings:settingsFrom(values,start),restart:values.has('restart'),start
+        },{revision:job.revision});
         changed();
-        notify('Settings saved. Choose Start to encode.');
+        notify(start ? 'Settings saved and video queued.' : 'Settings saved. Choose Start to encode.');
       });
-    bindSettings(job.settings);
+    bindSettings(job.settings,job.video);
   }
 
   function pair(endpoint) {
@@ -378,6 +430,8 @@ export function forms(state, changed) {
     if (act === 'unpick') {
       files.splice(Number(id),1);
       fileList();
+      $(`[data-act=unpick][data-id="${Math.min(Number(id),files.length-1)}"]`,modal)?.focus();
+      if (!files.length) $('.pick-zone',modal).focus();
     }
   });
   let dragDepth = 0;

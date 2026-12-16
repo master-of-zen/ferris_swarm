@@ -138,6 +138,16 @@ struct FfprobeStream {
     side_data_list: Vec<serde_json::Value>,
 }
 
+/// FFmpeg applies display rotation before filtering, so a quarter turn changes
+/// the dimensions used for both the upload preview and the encoder.
+pub fn swaps_dimensions(side_data: &[serde_json::Value]) -> bool {
+    side_data.iter().any(|data| {
+        data.get("rotation")
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|angle| angle.rem_euclid(180) == 90)
+    })
+}
+
 impl FfprobeStream {
     fn tag(&self, name: &str) -> Option<String> {
         self.tags
@@ -352,13 +362,7 @@ pub async fn index_source(tools: &MediaTools, source: &Path) -> Result<SourceInd
         .ok_or_else(|| DomainError::MediaProbeFailed("video stream missing height".into()))?;
     let mut sar =
         clean_opt(video_stream.sample_aspect_ratio.clone()).unwrap_or_else(|| "1:1".to_string());
-    // FFmpeg applies the display matrix before our filter chain. Phone videos often
-    // store landscape pixels with a quarter turn, so verify the displayed dimensions.
-    if video_stream.side_data_list.iter().any(|data| {
-        data.get("rotation")
-            .and_then(serde_json::Value::as_i64)
-            .is_some_and(|angle| angle.rem_euclid(180) == 90)
-    }) {
+    if swaps_dimensions(&video_stream.side_data_list) {
         std::mem::swap(&mut width, &mut height);
         if let Some((w, h)) = sar.split_once(':')
             && w != "0"
