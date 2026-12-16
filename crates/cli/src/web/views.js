@@ -1,4 +1,4 @@
-import {$, esc, icon, btn, square, option, bytes, count, clock, workerName, eventText, ratio, track, modes, codecs, inProgress, readyToStart, presetLabel} from './ui.js';
+import {$, esc, icon, btn, square, option, bytes, count, clock, workerName, eventText, ratio, track, modes, codecs, inProgress, readyToStart, presetLabel, filename, trackWarning} from './ui.js';
 
 export const pages = {queue:'Queue', workers:'Workers', matrix:'Matrix', timing:'Timing', events:'Events'};
 const stamps = {
@@ -19,7 +19,8 @@ const link = (act, label, id = '') =>
 const empty = (mark, title, subtitle, action = '') =>
   `<div class="panel empty">${icon(mark,30)}<h2>${title}</h2><p>${subtitle}</p>${action}</div>`;
 const jobLink = job =>
-  `<button type="button" class="link title" data-act="inspect" data-id="${job.id}" title="${esc(job.label)}"><span class="truncate">${esc(job.label)}</span></button>`;
+  `<button type="button" class="link title" data-act="inspect" data-id="${job.id}" aria-label="${esc(job.label)}">${filename(job.label)}</button>`;
+const newestFirst = (a,b) => (b.stopped ?? b.created) - (a.stopped ?? a.created);
 const scope = (jobs, selected, all = false) =>
   `<label class="row scope">File<select id="scope">${all ? option('','All videos',selected) : ''}
   ${jobs.map(j => option(j.id,j.label,selected)).join('')}</select></label>`;
@@ -173,7 +174,7 @@ function jobRow(job, expanded) {
     <div class="qrow">
       <button type="button" data-act="expand" data-id="${job.id}" class="title" aria-expanded="${expanded}" title="${expanded ? 'Hide' : 'Show'} details · ${esc(job.label)}">
         <span class="chip-icon">${icon('film',19)}</span>
-        <span class="grow"><span class="truncate">${esc(job.label)}</span><small>${bytes(job.bytes)}${duration}</small></span>
+        <span class="grow">${filename(job.label)}<small>${bytes(job.bytes)}${duration}</small></span>
         ${icon('chevron',14)}
       </button>
       <div class="format">${codecs[s.codec].name}<small>CRF ${s.crf} · P${s.preset}</small></div>
@@ -187,6 +188,7 @@ function jobRow(job, expanded) {
       <div class="speed mono">${speed ? speed.toFixed(1)+' fps' : '—'}<small>${eta ? 'ETA '+eta : speed && !current ? 'Run avg.' : ''}</small></div>
       <div class="opts row">${actions(job)}</div>
     </div>
+    ${job.video.track_count > 1 ? `<div class="qerror warn">${icon('alert')} ${trackWarning(job.video)}</div>` : ''}
     ${job.workerIssue ? `<div class="qerror warn">${esc(job.workerIssue)} ${link('nav','Manage workers','workers')}</div>` : ''}
     ${job.error && job.error !== job.workerIssue ? `<div class="qerror ${status === 'needs_settings' ? 'warn' : ''}">${esc(job.error)}</div>` : ''}
     ${expanded ? inspector(job,metrics) : ''}
@@ -203,7 +205,7 @@ function limit(n) {
 export function queue(data, view) {
   const jobs = data.jobs;
   const active = jobs.filter(j => j.status !== 'finished');
-  const done = jobs.filter(j => j.status === 'finished').reverse();
+  const done = jobs.filter(j => j.status === 'finished').sort(newestFirst);
   const selected = view.finished ? done : active;
   const add = btn('add','Add videos','add','','primary');
   const tools = `<div class="tools"><h1>Encode queue</h1>${jobs.length ? add : limit(data.limit)}</div>`;
@@ -298,11 +300,18 @@ export function matrix(data) {
 
 const ms = n => n >= 1000 ? (n/1000).toFixed(2)+' s' : n+' ms';
 export function timing(data,view) {
-  const jobs = data.jobs.filter(j => j.report.timings.length || inProgress(j) || j.id === view.timingId);
-  const job = jobs.find(j => j.id === view.timingId) || jobs.find(inProgress) || jobs.at(-1);
+  const jobs = data.jobs.filter(j => j.started || j.report.timings.length || j.id === view.timingId);
+  const job = jobs.find(j => j.id === view.timingId) || jobs.find(inProgress) ||
+    jobs.filter(j => j.report.timings.length).sort(newestFirst)[0] || jobs.at(-1);
   const title = `<div class="tools"><h1>Segment timing</h1>${job ? scope(jobs,job.id) : ''}</div>`;
-  if (!job?.report.timings.length) return title + empty('clock','Waiting for verified segments','Transfer and encoding times appear after the first segment finishes.',
-    job ? btn('inspect','View job','arrow',job.id) : btn('nav','View queue','arrow','queue'));
+  if (!job) return title + empty('clock','No segment timings yet','Start an encode to see transfer and encoding times.',btn('nav','View queue','arrow','queue'));
+  if (!job.report.timings.length) {
+    const waiting = inProgress(job) || job.status === 'queued';
+    const message = waiting ? 'Transfer and encoding times appear after the first new segment finishes.'
+      : job.report.reused ? 'Reused segments have no new timing measurements.'
+      : 'This run has no verified segments. Open the job to check its status.';
+    return title + empty('clock',waiting ? 'Waiting for verified segments' : 'No timings for this run',message,btn('inspect','View job','arrow',job.id));
+  }
   const rows = job.report.timings;
   const total = t => t.upload_ms+t.encode_ms+t.download_ms;
   const maximum = Math.max(1,...rows.map(total));
@@ -314,7 +323,7 @@ export function timing(data,view) {
       ${stages.map(([,field,label]) => `<td class="num" data-label="${label}">${ms(t[field])}</td>`).join('')}
       <td class="num" data-label="FPS">${t.fps > 0 ? t.fps.toFixed(1) : '—'}</td><td class="num" data-label="Size">${bytes(t.bytes)}</td></tr>`;
   }).join('');
-  return title+`<div class="between small dim"><span>Latest ${rows.length} verified segment${rows.length === 1 ? '' : 's'} · newest first</span>
+  return title+`<div class="between small dim"><div class="row relax timing-file">${jobLink(job)}<span>Latest ${rows.length} verified segment${rows.length === 1 ? '' : 's'} · newest first</span></div>
     <div class="row">${stages.map(([type,,label]) => `<span><i class="key ${type}"></i>${label}</span>`).join('')}</div></div>
     <div class="panel table-box"><table class="timing"><thead><tr><th>Segment</th><th>Worker</th><th class="num">Frames</th><th>Duration</th><th class="num">Upload</th><th class="num">Encode</th><th class="num">Download</th><th class="num">FPS</th><th class="num">Size</th></tr></thead>
     <tbody>${body}</tbody></table></div><p class="dim small">This computer encodes locally without transferring segments. Times come from each worker’s receipt.</p>`;

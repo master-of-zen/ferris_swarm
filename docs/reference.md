@@ -23,13 +23,15 @@ Open **Ferris Swarm** in your applications menu. The app starts a private local 
 2. Select **Start encoding** to begin immediately, or **Add to queue** to save the settings and start later. **Start all ready** skips jobs that need attention. **Concurrent jobs** controls how many videos can run together. Local jobs share the CPU pool.
 3. Select a filename to see verified frames, active segments, speed, estimated time left and worker assignments. The browser tab title tracks progress in the background. **Matrix** breaks down work by computer. **Timing** shows the latest 100 segment receipts for a video. **Events** shows progress, interruptions and retries. A page refresh keeps your place and filters.
 4. Use **Pause** or **Cancel job** to stop an encode. **Resume** and **Retry** check saved segments before continuing. Edit settings to choose another worker. Select **Start over** if changing settings requires discarding existing work.
-5. In **Finished**, select **Download** to save the MKV using your browser. **Remove job** deletes the managed job files, including its stored output. Your original file and downloaded copies stay in place.
+5. **Finished** lists the most recently completed videos first. Select **Download** to save the MKV using your browser. **Remove job** deletes the managed job files, including its stored output. Your original file and downloaded copies stay in place.
 
 Finish uploading before closing the tab. Encodes continue in the background. The power button quits the dashboard, pauses active jobs and stops any worker started there. Reopen the app and resume when ready.
 
 ### When a video needs attention
 
 - **Review** means the upload is saved. Choose **Fix settings**, select a compatible pixel format or encoder and choose **Save and start**. For a screen recording, 4:4:4 keeps fine color detail when available.
+- For a file with multiple video tracks, the queue shows how many tracks it found. Only the first goes into the MKV. Keep the original to preserve other camera angles.
+- If an encoder option is rejected, correct it under **Advanced settings** and submit again. The selection stays in the dialog and the correction applies to the whole batch.
 - **Stop upload** leaves accepted videos in the queue. If some files fail, the picker keeps only the files still to add. Repeated filenames receive numbers in the queue and suggested download names. Expand the job to check the original name.
 - If the app stops unexpectedly, **Resume** rechecks saved segments before reusing them. To keep that work, leave the encode settings unchanged. If another tab edits a job, reopen its settings to review the newer values.
 - A missing or changed MKV leaves an error on its row. Restore the managed output and try **Download** again, or add the original video to encode it again.

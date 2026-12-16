@@ -235,6 +235,25 @@ async function pairTest(page, worker, source) {
     return text;
   });
   assert.ok(privateCode.length>40,'No private code copied');
+  await worker.evaluate(()=>{
+    navigator.clipboard.writeText = async () => { throw new Error('Clipboard blocked'); };
+  });
+  await click(worker,'Copy pairing code');
+  const reveal = dialog(worker).getByLabel('Show private code');
+  await reveal.waitFor();
+  assert.equal(await dialog(worker).locator('[readonly]').getAttribute('type'),'password');
+  assert.ok(await reveal.evaluate(el=>el===document.activeElement));
+  await worker.keyboard.press('Space');
+  await worker.keyboard.press('ControlOrMeta+c');
+  assert.ok(await worker.evaluate(async ()=>{
+    delete navigator.clipboard.writeText;
+    const copied = await navigator.clipboard.readText();
+    await navigator.clipboard.writeText('');
+    return !!copied && copied===document.querySelector('dialog [readonly]').value;
+  }),'Could not manually copy the revealed code');
+  await worker.keyboard.press('Escape');
+  await closed(worker);
+  console.log('PASS clipboard fallback, masked by default, keyboard reveal and manual copy');
   await click(page,'Workers');
   await click(page,'Pair worker');
   await dialog(page).locator('[name=code]').fill('not-a-code');
@@ -435,6 +454,8 @@ async function interruptedBatchTest(client,page,source) {
   assert.equal(await dialog(page).locator('.file').count(),1);
   await click(dialog(page),'Remove broken.mp4');
   assert.ok(await error.isHidden());
+  assert.ok(await button(dialog(page),'Start encoding').isDisabled());
+  assert.ok(await button(dialog(page),'Add to queue').isDisabled());
   await click(dialog(page),'Cancel');
   await page.setViewportSize({width:1366,height:860});
   const [first,second] = (await state(page)).jobs.slice(count);
@@ -449,7 +470,68 @@ async function interruptedBatchTest(client,page,source) {
   const a = await downloaded(page,first.id,source,144);
   const b = await downloaded(page,second.id,source,144);
   assert.notEqual(a.name,b.name);
+  assert.equal(await page.locator('.job').first().getAttribute('data-job'),first.id);
+  await click(page,'Timing');
+  assert.equal(await page.locator('#scope').inputValue(),first.id);
+  await page.locator('.timing-file [data-act=inspect]').click();
+  await page.locator(`[data-job="${first.id}"] .inspector`).waitFor();
+  await click(page,'Add videos');
+  await page.goBack();
+  await closed(page);
+  await page.locator('.timing').waitFor();
+  await page.goForward();
+  await page.locator(`[data-job="${first.id}"] .inspector`).waitFor();
   console.log('PASS stop during initial check, partial mobile upload, missing input, independent batch jobs and distinct downloads');
+  console.log('PASS completion order, Timing to job, Back dismisses idle forms and Forward retains job details');
+}
+
+async function trackTest(page,source) {
+  const angles = join(root,'angles.mp4');
+  ffmpeg(['-i',source,'-map','0:v','-map','0:v','-map','0:a','-c','copy',angles]);
+  const name = 'An extended recording of a concert with multiple cameras · take 012.mp4';
+  const input = file=>({name,mimeType:'video/mp4',buffer:fs.readFileSync(file)});
+  await page.setViewportSize({width:320,height:568});
+  await choose(page,[input(angles),input(source)]);
+  const form = dialog(page);
+  await form.locator('summary').click();
+  const options = form.locator('[name=options]');
+  await options.fill('not-an-option=1');
+  await form.locator('summary').click();
+  let checks = 0;
+  const countChecks = request=>{if (request.url().endsWith('/api/jobs/check')) checks++;};
+  page.on('request',countChecks);
+  await click(form,'Add to queue');
+  await form.locator('#dialog-error').filter({hasText:'not-an-option'}).waitFor();
+  page.off('request',countChecks);
+  assert.equal(checks,1);
+  assert.equal(await form.locator('.file').count(),2);
+  assert.ok(await options.evaluate(el=>el===document.activeElement && el.closest('details').open));
+  await options.fill('keyint=48');
+  await submit(page,'Add to queue');
+  const [first,second] = (await state(page)).jobs.slice(-2);
+  const row = id=>page.locator(`[data-job="${id}"]`);
+  const warning = /first of 2 video tracks/;
+  await row(first.id).getByText(warning).waitFor();
+  assert.equal(await row(second.id).locator('.qerror').count(),0);
+  assert.ok(await row(second.id).locator('.filename').evaluate(el=>{
+    const tail = el.lastElementChild;
+    return el.textContent===el.title && tail.textContent.endsWith('(2).mp4') &&
+      tail.getBoundingClientRect().right<=el.getBoundingClientRect().right+1;
+  }),'Duplicate suffix was clipped');
+  await click(row(first.id),'Edit settings');
+  await dialog(page).getByText(warning).waitFor();
+  await submit(page,'Save and start');
+  await waitForJob(page,first.id,j=>j.status==='finished','multi-track video');
+  await page.locator('.tabs [data-id=finished]').click();
+  await row(first.id).getByText(warning).waitFor();
+  await downloaded(page,first.id,source,144);
+  await click(row(first.id),'Remove job');
+  await submit(page,'Remove job');
+  await page.locator('.tabs [data-id=queue]').click();
+  await click(row(second.id),'Remove job');
+  await submit(page,'Remove job');
+  await page.setViewportSize({width:1366,height:860});
+  console.log('PASS shared settings correction, long duplicate names and multi-track warning before and after encoding');
 }
 
 async function correctionTest(client,page,source) {
@@ -617,6 +699,10 @@ async function widths(page) {
     for (const name of ['Workers','Matrix','Timing','Events','Queue']) {
       await click(page,name);
       await fits(page,width,name);
+      if (name==='Timing') {
+        assert.ok(await page.locator('.table-box').evaluate(el=>el.scrollWidth<=el.clientWidth+1),
+          `Timing columns cut off at ${width}px`);
+      }
     }
     await click(page,'Add videos');
     await dialog(page).locator('summary').click();
@@ -709,6 +795,7 @@ async function main() {
   assert.equal((await state(page)).jobs.length,5);
   assert.ok(fs.existsSync(original) && fs.existsSync(other));
   await interruptedBatchTest(client,page,other);
+  await trackTest(page,other);
   await correctionTest(client,page,other);
   await quit(page,client);
   await restartTest(original);

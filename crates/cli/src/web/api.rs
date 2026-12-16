@@ -240,7 +240,7 @@ async fn action(
     if let Action::Configure { settings, .. } = &action {
         settings
             .validate(&app.config, Some(&job.video))
-            .map_err(|err| Problem::bad(settings_message(&err)))?;
+            .map_err(|err| Problem(StatusCode::UNPROCESSABLE_ENTITY, settings_message(&err)))?;
     }
     job.action(&app.job_dir(id), action)?;
     app.wake.notify_one();

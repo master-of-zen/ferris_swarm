@@ -399,6 +399,9 @@ main.addEventListener('change',e => {
 });
 window.addEventListener('popstate',e => {
   if (!data || closed || !e.state?.workspace) return;
+  // Back and Forward leave the old view's form behind. Never interrupt an
+  // upload or a submitted action just because history changed.
+  dialogs.dismissIdle();
   Object.assign(view,locationState(e.state.workspace));
   lastPosition = JSON.stringify(e.state.workspace);
   reconcileSelection();

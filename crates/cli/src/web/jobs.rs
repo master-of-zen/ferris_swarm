@@ -106,6 +106,9 @@ impl Settings {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Video {
+    /// Zero for older records that have not been probed again.
+    #[serde(default)]
+    pub track_count: usize,
     pub width: u32,
     pub height: u32,
     pub duration: Option<f64>,
@@ -490,6 +493,13 @@ impl Queue {
 
 pub fn settings_message(error: &DomainError) -> String {
     let text = match error {
+        DomainError::UnsupportedCodecOption { codec, key, reason } => {
+            if reason.contains("allowlist") {
+                format!("Remove “{key}” from Encoder options. It is not supported by {codec}.")
+            } else {
+                format!("Check “{key}” in Encoder options for {codec} ({reason}).")
+            }
+        },
         DomainError::InvalidEncodeSpec(message) | DomainError::InvalidInput(message) => {
             message.clone()
         },
@@ -553,6 +563,9 @@ async fn execute(app: &App, job: Job, token: CancellationToken) -> Result<()> {
     let emit = Arc::new(move |event| {
         let mut queue = target.queue.lock().unwrap();
         if let Some(job) = queue.jobs.iter_mut().find(|job| job.id == id) {
+            if let JobEvent::EncodePlan { video_tracks, .. } = &event {
+                job.video.track_count = *video_tracks;
+            }
             // A fresh run only replaces the old manifest after successful
             // worker selection. Keep that intent if probing fails or is paused.
             let initialized = job.fresh

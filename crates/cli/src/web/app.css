@@ -83,6 +83,10 @@ button:active:not(:disabled) {transform:translateY(1px)}
 .warn {color:var(--gold)}
 .error {color:var(--red)}
 .truncate {display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.filename {display:flex;min-width:0;white-space:pre;overflow:hidden}
+.filename .truncate {white-space:inherit}
+.filename>span:last-child {flex:none}
+.file .filename {flex:1}
 .wrap {overflow-wrap:anywhere}
 .row,.between,.tools {display:flex;gap:10px;align-items:center;min-width:0}
 .row.relax,.between,.tools {flex-wrap:wrap}
@@ -154,10 +158,10 @@ footer {color:var(--faint);font-size:13px;padding:21px 2px 28px}
 .qhead {background:var(--quiet);padding-block:12px}
 .job,.worker+.worker {border-top:1px solid var(--line)}
 .qrow .title {justify-content:flex-start;text-align:left;gap:12px}
-.title .truncate {font-weight:700;font-size:14px;line-height:1.42}
+.title .filename {font-weight:700;font-size:14px;line-height:1.42}
 .qrow small,.worker small {display:block;line-height:1.5;color:var(--muted);font-size:13px;margin-top:3px;font-weight:400}
 .qrow .chip-icon {height:38px;width:34px;border-radius:7px}
-.qrow .title:hover .truncate {color:var(--hot)}
+.qrow .title:hover .filename {color:var(--hot)}
 .qrow .title>svg {color:var(--muted);margin-right:4px}
 .qrow .title[aria-expanded=true]>svg {transform:rotate(180deg)}
 .qrow .title[aria-expanded=true] .chip-icon {background:var(--warm);color:var(--hot)}
@@ -204,7 +208,7 @@ table {table-layout:auto;border-collapse:collapse;width:100%;font-size:14px;whit
 thead {background:var(--quiet)}
 th,td {padding:12px 18px;text-align:left}
 td {border-top:1px solid var(--line)}
-td .truncate,th .truncate {max-width:210px}
+td .filename,.timing .truncate,th .truncate {max-width:210px}
 .num {text-align:right}
 td .link {color:var(--ink)}
 td .link:hover {color:var(--hot)}
@@ -217,6 +221,7 @@ td .link:hover {color:var(--hot)}
 .key {display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px}
 .scope {font-size:14px}
 .scope select {max-width:min(300px,70vw)}
+.timing-file .title {max-width:min(340px,100%)}
 .timeline {padding:2px 18px}
 .event {display:grid;grid-template-columns:74px minmax(90px,22%) minmax(0,1fr);gap:16px;align-items:baseline;padding:13px 0;font-size:14px}
 .event+.event {border-top:1px solid var(--line)}
@@ -262,6 +267,11 @@ input[type=checkbox] {width:16px;height:16px;flex:none;margin:0}
 #reporting {display:grid;grid-template-columns:minmax(0,1fr);gap:12px;padding:24px;font-size:14px}
 .notice.review {background:var(--quiet);color:var(--ink)}
 /* Compact screens */
+@media(min-width:761px) and (max-width:1024px) {
+  .timing th,.timing td {padding-inline:8px}
+  .timing .bars {min-width:82px}
+  .timing .truncate {max-width:120px}
+}
 @media(max-width:1100px) {
   .shell {width:calc(100% - 44px)}
   .qrow {grid-template-columns:minmax(145px,1.45fr) minmax(90px,.7fr) minmax(94px,.72fr) minmax(119px,1fr) 162px;gap:12px;padding-inline:16px}
@@ -287,7 +297,7 @@ input[type=checkbox] {width:16px;height:16px;flex:none;margin:0}
 }
 @media(max-width:760px) {
   .shell {width:calc(100% - 32px)}
-  #toast {position:static;transform:none;max-width:none;width:auto;margin-top:14px;box-shadow:none;padding:9px 12px}
+  #toast {top:8px;bottom:auto;padding:9px 12px}
   .top {flex-wrap:wrap;gap:0;padding-top:12px}
   nav {width:100%;order:3;justify-content:space-between;gap:5px;margin-top:4px}
   nav button {min-height:47px}
@@ -364,6 +374,7 @@ input[type=checkbox] {width:16px;height:16px;flex:none;margin:0}
   .dialog-body,.dialog-actions {padding-inline:13px}
   .dialog-actions .btn svg {display:none}
   .timeline {padding-inline:12px}
+  .fields {grid-template-columns:minmax(0,1fr)}
 }
 
 @media(max-width:760px) {
@@ -373,7 +384,7 @@ input[type=checkbox] {width:16px;height:16px;flex:none;margin:0}
   .table-box tr+tr {border-top:1px solid var(--line)}
   .table-box td {min-width:0;border:0;padding:0;overflow-wrap:anywhere;white-space:normal}
   .table-box td[data-label]::before {content:attr(data-label);color:var(--muted);font:13px var(--mono)}
-  .table-box td .truncate {max-width:100%}
+  .table-box td .filename,.table-box td .truncate {max-width:100%}
   .matrix tr {grid-template-columns:minmax(0,1fr)}
   .matrix td:not(:first-child) {display:flex;justify-content:space-between;gap:10px;text-align:right}
   .matrix td::before {text-align:left}

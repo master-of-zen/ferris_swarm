@@ -33,6 +33,16 @@ export const square = (act, label, mark, id = '', kind = '') =>
   `<button type="button" class="square ${kind}" data-act="${act}" data-id="${esc(id)}" title="${esc(label)}" aria-label="${esc(label)}">${icon(mark,17)}</button>`;
 export const option = (value, label, current) =>
   `<option value="${esc(value)}" ${current === value ? 'selected' : ''}>${esc(label)}</option>`;
+// Keep scene numbers, duplicate suffixes and the extension visible in tight
+// rows. Both halves still form the complete filename for assistive technology.
+export function filename(name) {
+  const chars = Array.from(name);
+  const tail = chars.splice(-11).join('');
+  return `<span class="filename" title="${esc(name)}"><span class="truncate">${esc(chars.join(''))}</span><span>${esc(tail)}</span></span>`;
+}
+export function trackWarning(video) {
+  return video.track_count > 1 ? `Only the first of ${video.track_count} video tracks is included in the MKV. Keep the original for the other tracks.` : '';
+}
 export const codecs = {
   'svt-av1': {name:'SVT-AV1', description:'AV1', max:13, preset:6},
   'aom-av1': {name:'AOM-AV1', description:'AV1', max:8, preset:4},

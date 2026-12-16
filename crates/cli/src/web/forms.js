@@ -1,4 +1,4 @@
-import {$, api, esc, notify, icon, square, option, bytes, codecs, modes, upload, workerName, inProgress, presetLabel} from './ui.js';
+import {$, api, esc, notify, icon, square, option, bytes, codecs, modes, upload, workerName, inProgress, presetLabel, filename, trackWarning} from './ui.js';
 
 const modal = $('#modal');
 const picker = $('#picker');
@@ -13,17 +13,22 @@ const hints = {
 
 export function forms(state, changed) {
   let files = [], busy = false, uploading = null, dialogType = '', offline = false;
+  function updateSubmit() {
+    const disabled = busy || offline || (dialogType === 'add' && !files.length);
+    for (const button of modal.querySelectorAll('[type=submit]')) button.disabled = disabled;
+  }
   function setOffline(value) {
     const reconnecting = offline && !value;
     offline = value;
     if (!modal.open) return;
     $('#dialog-offline',modal).hidden = !offline;
-    for (const button of modal.querySelectorAll('[type=submit]')) button.disabled = busy || offline;
+    updateSubmit();
     if (reconnecting) $('[name=mode]',modal)?.onchange();
   }
+  const dismissIdle = () => { if (!busy && modal.open) modal.close(); };
   const cancel = () => {
     if (uploading) uploading.abort();
-    else if (!busy) modal.close();
+    else dismissIdle();
   };
   modal.addEventListener('cancel', e => { e.preventDefault(); cancel(); });
   modal.addEventListener('close', () => {
@@ -57,8 +62,8 @@ export function forms(state, changed) {
       busy = value;
       base.inert = value;
       base.hidden = value && type === 'add';
+      updateSubmit();
       for (const b of form.querySelectorAll('button[type=submit]')) {
-        b.disabled = value || offline;
         b.hidden = value && type === 'add';
         if (value) b.dataset.label = b.innerHTML;
         if (!value && b.dataset.label) b.innerHTML = b.dataset.label;
@@ -72,6 +77,7 @@ export function forms(state, changed) {
       if (busy || offline || !onSubmit) return;
       error.hidden = true;
       const values = new FormData(form);
+      let focus = error;
       lock(true);
       if (e.submitter) e.submitter.textContent = type === 'add' ? 'Adding…' : 'Working…';
       try {
@@ -81,9 +87,14 @@ export function forms(state, changed) {
         if (err.status === 409) changed();
         error.textContent = err.message;
         error.hidden = false;
+        const options = form.elements.namedItem('options');
+        if (err.status === 422 && options?.value.trim()) {
+          options.closest('details').open = true;
+          focus = options;
+        }
       } finally {
         lock(false);
-        if (!error.hidden) error.focus();
+        if (!error.hidden) focus.focus();
       }
     };
     modal.showModal();
@@ -97,9 +108,10 @@ export function forms(state, changed) {
 
   function fileList() {
     $('#dialog-error').hidden = true;
+    updateSubmit();
     const total = files.reduce((n,f) => n + f.size,0);
     const rows = files.map((file,i) =>
-      `<div class="file">${icon('film',18)}<span class="truncate grow" title="${esc(file.name)}">${esc(file.name)}</span>
+      `<div class="file">${icon('film',18)}${filename(file.name)}
         <span class="small dim">${bytes(file.size)}</span>${square('unpick','Remove '+file.name,'close',i)}</div>`).join('');
     $('#selection').innerHTML = rows ? `<div class="form-label"><h3>${files.length} video${files.length===1?'':'s'} · ${bytes(total)}</h3>
       <button class="link" type="button" data-act="choose">${icon('add')}Add more</button></div>
@@ -123,7 +135,7 @@ export function forms(state, changed) {
       </label>
       <label class="field">Quality (CRF)
         <input type="number" name="crf" required min="0" max="${avc?51:63}" step="${avc?0.1:1}" value="${settings.crf}">
-        <small>Lower keeps more detail</small>
+        <small id="quality-note"></small>
       </label>
       <label class="field">Speed preset<select name="preset"></select><small id="speed-note"></small></label>
     </div>
@@ -153,6 +165,7 @@ export function forms(state, changed) {
       preset.innerHTML = labels.join('');
       crf.max = x ? 51 : 63;
       crf.step = x ? 0.1 : 1;
+      $('#quality-note').textContent = (x ? '0–51, tenths allowed.' : '0–63, whole numbers.')+' Lower keeps more detail.';
       $('#speed-note').textContent = x ? 'Lower is faster' : 'Higher is faster';
       const example = x ? 'keyint=48' : codec.value === 'svt-av1' ? 'film-grain=8' : 'tune=ssim';
       $('#options-note').textContent = `Optional. Enter one setting per line, such as ${example} for ${spec.name}.`;
@@ -267,6 +280,9 @@ export function forms(state, changed) {
           changed('added');
         } catch (err) {
           if (err.name === 'AbortError') break;
+          // Settings are shared across the batch. Correct them once before
+          // retrying instead of repeating the same failure for every file.
+          if (err.status === 422) throw err;
           failures.push(file.name+' · '+err.message);
         }
       }
@@ -309,7 +325,7 @@ export function forms(state, changed) {
     const copied = template ? `<div class="notice review wrap">Using encoder settings from “${esc(template.label)}”. Choose new videos below. Worker selection starts with this computer only.</div>` : '';
     show('add','Add videos',
       `${copied}<div id="selection"></div>${settingsForm(settings)}
-      <p class="hint">One MKV per video. Temporary copies are removed after a successful encode.</p>`,
+      <p class="hint">One MKV per file. Only the first video track is encoded. Temporary copies are removed after a successful encode.</p>`,
       submit('Add to queue','queue','','')+submit('Start encoding','run','play'),
       (form, action) => send(form,action === 'run'));
     fileList();
@@ -322,6 +338,7 @@ export function forms(state, changed) {
       <p class="hint">Changing the codec, quality or format requires a new encode. Changing workers can reuse compatible segments.</p>` : '';
     show('edit',review ? 'Fix settings' : 'Edit settings',`<div><h3 class="wrap">${esc(job.label)}</h3>
       <p>${job.video.width}×${job.video.height} · ${esc(job.video.codec)} · ${esc(job.video.format)}</p></div>
+      ${job.video.track_count > 1 ? `<div class="notice review">${trackWarning(job.video)}</div>` : ''}
       ${review ? `<div class="notice review">${esc(job.error)} Your upload is saved.</div>` : ''}
       ${settingsForm(job.settings,review)}${restart}`,
       submit('Save settings','save','','')+submit('Save and start','run','play'), async (values,action) => {
@@ -414,15 +431,16 @@ export function forms(state, changed) {
       await navigator.clipboard.writeText(code);
       notify('Private pairing code copied. Paste it only on a trusted client.');
     } catch {
-      show('code','Private pairing code',`<p>Clipboard access is blocked. Copy the selected code and keep it private.</p>
+      show('code','Private pairing code',`<p>Clipboard access is blocked. Select <strong>Show private code</strong>, then copy the highlighted text. Only share it with a trusted client.</p>
         <label class="field">Pairing code<input readonly type="password" autocomplete="off"></label>
         <label class="check"><input type="checkbox">Show private code</label>`,'',null);
       const field = $('input[readonly]',modal);
       field.value = code;
-      field.select();
-      $('input[type=checkbox]',modal).onchange = e => {
+      const reveal = $('input[type=checkbox]',modal);
+      reveal.focus();
+      reveal.onchange = e => {
         field.type = e.target.checked ? 'text' : 'password';
-        field.select();
+        if (e.target.checked) field.select();
       };
     }
   }
@@ -467,5 +485,5 @@ export function forms(state, changed) {
     dragging(false);
     if (e.dataTransfer.files.length) add(e.dataTransfer.files);
   });
-  return {add, edit, confirm, cpuSlots, share, pair, copy, rename, setOffline, choose:()=>picker.click()};
+  return {add, edit, confirm, cpuSlots, share, pair, copy, rename, setOffline, dismissIdle, choose:()=>picker.click()};
 }

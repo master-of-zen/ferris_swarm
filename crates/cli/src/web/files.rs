@@ -93,7 +93,7 @@ impl Addition {
         }
         self.settings
             .validate(&app.config, None)
-            .map_err(|err| Problem::bad(settings_message(&err)))?;
+            .map_err(|err| Problem(StatusCode::UNPROCESSABLE_ENTITY, settings_message(&err)))?;
         Ok(())
     }
 }
@@ -135,7 +135,9 @@ async fn identify(path: &Path) -> Api<Video> {
             "-format_whitelist",
             CONTAINERS,
             "-select_streams",
-            "V:0",
+            // Count all moving video streams (excluding cover art). The
+            // encoder still uses the first, including its display rotation.
+            "V",
             "-show_entries",
             "stream=width,height,codec_name,pix_fmt:stream_side_data=rotation:format=duration",
             "-of",
@@ -155,7 +157,8 @@ async fn identify(path: &Path) -> Api<Video> {
         return Err(invalid());
     }
     let data: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|_| invalid())?;
-    let stream = &data["streams"][0];
+    let streams = data["streams"].as_array().ok_or_else(invalid)?;
+    let stream = streams.first().ok_or_else(invalid)?;
     let dimension = |key: &str| {
         stream[key]
             .as_u64()
@@ -170,6 +173,7 @@ async fn identify(path: &Path) -> Api<Video> {
         std::mem::swap(&mut width, &mut height);
     }
     Ok(Video {
+        track_count: streams.len(),
         width,
         height,
         duration: data["format"]["duration"]
