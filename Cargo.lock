@@ -632,7 +632,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "ferris-swarm-cli"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "axum",
  "clap",
@@ -661,7 +661,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-swarm-domain"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-swarm-media"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "av-scenechange",
  "ferris-swarm-domain",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-swarm-scheduler"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "ferris-swarm-domain",
  "ferris-swarm-media",
@@ -714,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-swarm-transport"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-swarm-worker"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "ferris-swarm-domain",
  "ferris-swarm-media",

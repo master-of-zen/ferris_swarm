@@ -20,7 +20,7 @@ The dashboard itself always stays on the local computer. Only the authenticated 
 4. Check `ferris-swarm workers --codec x264 --local off`. Choose a codec installed on the worker. A ready worker shows its encoder build, available slots and thread budget.
 5. Run `ferris-swarm encode input.mp4 output.mkv --codec x264 --local off --dry-run`. Remove `--dry-run` to encode.
 
-See the [worker setup guide](README.md#add-a-worker) for selection policies, manual endpoints and credentials.
+See the [worker setup guide](docs/reference.md#add-a-worker) for selection policies, manual endpoints and credentials.
 
 ## What discovery changes
 

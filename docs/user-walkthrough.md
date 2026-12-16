@@ -25,7 +25,7 @@ Check the selected worker, frame size, cadence, pixel format and codec. Remove `
 | Manage workers | Removing a stale pairing required editing a credentials file. | `workers --saved` lists saved entries offline. `unpair WORKER_ID` forgets a pairing on this client. Static entries stay under manual control. |
 | Use the browser | The offline prototype could only simulate an upload. | [The dashboard](../README.md#browser-dashboard) streams real files to the local service, runs the scheduler and offers verified results for download. |
 | Submit a batch | One missing input blocked later jobs. Duplicate names looked identical, and upload errors could be hidden on narrow screens. | Each ready video can start independently. The picker keeps failed files selected, reports the number added and numbers duplicate names in the queue and downloads. |
-| Fix a recording | Unsupported source formats failed after scheduling. Rotated phone videos showed the wrong dimensions. | [Review a saved upload](../README.md#when-a-video-needs-attention) and choose a compatible format without transferring the file again. The queue shows the display dimensions. |
+| Fix a recording | Unsupported source formats failed after scheduling. Rotated phone videos showed the wrong dimensions. | [Review a saved upload](reference.md#when-a-video-needs-attention) and choose a compatible format without transferring the file again. The queue shows the display dimensions. |
 | Compare encoder settings | Switching encoders reset quality and carried incompatible options across codecs. | Each encoder keeps its own draft while the form is open. A stale tab cannot silently overwrite newer edits. |
 | Recover interrupted work | A forced exit could hide saved segments and let a settings change discard them. | The dashboard reads committed segments after a restart. Resume verifies them. A change that discards progress requires **Start over**. |
 | Retrieve a finished video | A missing result replaced the dashboard with an error response. | The error stays on the job. Restore the original result to retry the download. New jobs check file size and modification time. Older records only have size information. |
@@ -36,9 +36,9 @@ Check the selected worker, frame size, cadence, pixel format and codec. Remove `
 
 - Run `./demo_zero_config.sh x264` or substitute another installed codec. The demo checks 72 decoded frames and byte-identical PCM audio.
 - Run `cargo test --workspace --locked`. The [CLI tests](../crates/cli/tests/e2e_cli.rs) include changes to the source and destination during encoding, resume mismatches, cancellation, rotated video, covers, subtitles and timestamp comparisons.
-- Run `python3 scripts/check_media.py` after the [release build](../README.md#encode-your-own-file) to repeat the [local and remote media comparison](../README.md#check-media-on-one-machine). It generates its own clips and starts a temporary worker on loopback.
+- Run `python3 scripts/check_media.py` after the [release build](../README.md#try-it-on-this-computer) to repeat the [local and remote media comparison](reference.md#check-media-on-one-machine). It generates its own clips and starts a temporary worker on loopback.
 - Run `./test_mdns.sh` on a Linux host with [namespace support](../MDNS_IMPLEMENTATION.md#test-without-a-second-computer). It exercises two isolated network stacks, pairing, a remote encode, a port change and unpairing.
-- Run the [recovery scenarios](../README.md#test-recovery-on-one-machine) to interrupt real transfers and processes. Run `node scripts/check_web_ui.cjs` with Playwright and Chromium for the live dashboard. The test starts two isolated services, checks real local and remote downloads and restores the saved queue.
+- Run the [recovery scenarios](reference.md#test-recovery-on-one-machine) to interrupt real transfers and processes. Run `node scripts/check_web_ui.cjs` with Playwright and Chromium for the live dashboard. The test starts two isolated services, checks real local and remote downloads and restores the saved queue.
 
 ## Limits of the walkthrough
 
